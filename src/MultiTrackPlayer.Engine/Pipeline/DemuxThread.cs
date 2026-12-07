@@ -95,9 +95,10 @@ public sealed unsafe class DemuxThread
         }
         // demux スレッドが満杯キューの Put でブロック中だとシーク要求を永遠にチェックできない
         //（映像リング満杯→映像キュー満杯→demux ブロック→全パイプライン凍結、の実機で観測された連鎖）。
-        // Put 待ちを中断させてループ先頭へ帰還させる
-        _videoQueue.AbortPutWaiters();
-        _audioQueue.AbortPutWaiters();
+        // 待機中の Put を起こすだけでなく、通知後に始まる旧世代の Put も拒む。
+        // ループ先頭の要求確認直後にシークされた場合も、満杯待ちへ入り込ませない。
+        _videoQueue.AbortPutWaiters(epoch);
+        _audioQueue.AbortPutWaiters(epoch);
         _wakeEvent.Set();
         return epoch;
     }
@@ -193,10 +194,13 @@ public sealed unsafe class DemuxThread
 
     private void PerformSeek(double targetSeconds, SeekEpoch epoch)
     {
+        long started = System.Diagnostics.Stopwatch.GetTimestamp();
+        Diagnostics.DiagnosticLog.Write("demux", $"seek 開始 target={targetSeconds:F3} epoch={epoch}");
         _epoch = epoch;
         double offset = double.IsNaN(PtsSyncOffset) ? 0.0 : PtsSyncOffset;
         long ts = (long)((targetSeconds + offset) * AV_TIME_BASE);
         int ret = avformat_seek_file(_fmtCtx, -1, long.MinValue, ts, ts, (int)AVSEEK_FLAG.Backward);
+        Diagnostics.DiagnosticLog.Write("demux", $"seek I/O 完了 target={targetSeconds:F3} epoch={epoch} ret={ret} elapsedMs={System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0}");
         if (ret < 0)
         {
             // 読み取り位置が変わらないまま以降の処理を続ける。目標より後ろを読んでいれば
@@ -211,6 +215,7 @@ public sealed unsafe class DemuxThread
         bool videoFlushed = _videoQueue.Flush(epoch);
         bool audioFlushed = _audioQueue.Flush(epoch);
         _eofReached = false;
+        Diagnostics.DiagnosticLog.Write("demux", $"seek 完了 target={targetSeconds:F3} epoch={epoch} videoFlushed={videoFlushed} audioFlushed={audioFlushed} elapsedMs={System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0}");
 
         // 世代を採番するのはこのクラスだけで、しかも単調増加なので、Flush が無視されるのは
         // 呼び出し規約が破られたとき（同じ世代で二度呼ぶ・古い世代で呼ぶ）に限られる。

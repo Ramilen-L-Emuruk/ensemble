@@ -1,101 +1,143 @@
-﻿using MultiTrackPlayer.Core.Models;
+using MultiTrackPlayer.Core.Models;
 using MultiTrackPlayer.Engine.Diagnostics;
+using MultiTrackPlayer.Engine.Utilities;
 
 namespace MultiTrackPlayer.Engine.Thumbnails;
 
-/// <summary>
-/// ファイルを開いた際にシークバー用サムネイルのキャッシュ確認・バックグラウンド生成を行う。
-/// 生成はUIスレッドをブロックしない別スレッドで実行し、ファイル切替時は前回の生成をキャンセルする。
-/// </summary>
+public sealed record ThumbnailCacheUpdate(long RequestId, string FilePath, ThumbnailSheet? Sheet);
+
+/// <summary>内容キーの照合と生成を並行し、切替済みファイルの通知を世代で排除する。</summary>
 public sealed class ThumbnailCacheService
 {
     private const int DefaultTileWidth = 160;
-
+    private readonly string? _cacheDirectory;
+    private readonly string? _identityCacheDirectory;
     private CancellationTokenSource? _cts;
+    private long _requestId;
+    public long CurrentRequestId => Interlocked.Read(ref _requestId);
+    public event EventHandler<ThumbnailCacheUpdate>? ThumbnailsReady;
 
-    /// <summary>キャッシュ済みが見つかった、または生成が完了した時に発火する。失敗時は null を渡す。</summary>
-    public event EventHandler<ThumbnailSheet?>? ThumbnailsReady;
+    public ThumbnailCacheService(string? cacheDirectory = null, string? identityCacheDirectory = null)
+    {
+        _cacheDirectory = cacheDirectory;
+        _identityCacheDirectory = identityCacheDirectory;
+    }
+
+    public void Cancel()
+    {
+        _cts?.Cancel();
+        Interlocked.Increment(ref _requestId);
+    }
 
     public void RequestForFile(string filePath, TimeSpan duration, int mediaWidth, int mediaHeight)
     {
-        DiagnosticLog.Write("thumbnail",
-            $"RequestForFile path={filePath} duration={duration.TotalSeconds:F1} w={mediaWidth} h={mediaHeight}");
-
-        // 走行中の生成タスクへ渡した CTS はまだ Token を参照しているため、ここで Dispose すると
-        // 破棄後の Token アクセスで ObjectDisposedException になる。Cancel のみ行い、Dispose はしない。
-        // （Generate は Token.IsCancellationRequested しか使わず WaitHandle を生成しないためリークは実害なし）
+        DiagnosticLog.Write("thumbnail", $"RequestForFile path={filePath} duration={duration.TotalSeconds:F1} w={mediaWidth} h={mediaHeight}");
         _cts?.Cancel();
+        // 実行中の処理が参照するため、切替元のCTSをここでDisposeしない。
         var cts = new CancellationTokenSource();
         _cts = cts;
-
-        var cached = ThumbnailCacheStore.Load(filePath, out string? cacheError);
-        // 読めなければ作り直すので致命ではないが、記録が無いと権限異常・破損が続いても気づけない
-        if (cacheError != null)
-            DiagnosticLog.Write("thumbnail", $"キャッシュ読み込み失敗（作り直す） path={filePath}: {cacheError}");
-        if (cached != null)
-        {
-            DiagnosticLog.Write("thumbnail", $"キャッシュ命中 path={filePath} sheet={cached.SheetPath}");
-            ThumbnailsReady?.Invoke(this, cached);
-            return;
-        }
-
-        if (duration <= TimeSpan.Zero || mediaWidth <= 0 || mediaHeight <= 0)
-        {
-            DiagnosticLog.Write("thumbnail", $"生成スキップ（パラメータ不正） path={filePath}");
-            ThumbnailsReady?.Invoke(this, null);
-            return;
-        }
-
-        DiagnosticLog.Write("thumbnail", $"バックグラウンド生成開始 path={filePath}");
-        // CancellationToken（構造体）を渡す。CTS のプロパティ（get_Token）を別スレッドから触らないことで、
-        // 次のファイル切替で CTS が Cancel されても破棄後アクセスの例外が起きないようにする。
-        var token = cts.Token;
-        Task.Run(() => GenerateAndPublish(filePath, duration.TotalSeconds, mediaWidth, mediaHeight, token));
-    }
-
-    private void GenerateAndPublish(
-        string filePath, double durationSeconds, int mediaWidth, int mediaHeight, CancellationToken token)
-    {
-        try
-        {
-            var (jpgPath, _) = ThumbnailCacheStore.GetCachePaths(filePath);
-            ThumbnailCacheStore.EnsureStorageDir();
-
-            var sheet = ThumbnailGenerator.Generate(
-                filePath, jpgPath, durationSeconds, mediaWidth, mediaHeight,
-                DefaultTileWidth, token,
-                onProgress: partial =>
-                {
-                    if (token.IsCancellationRequested) return;
-                    DiagnosticLog.Write("thumbnail", $"進捗更新 path={filePath} version={partial.Version}");
-                    ThumbnailsReady?.Invoke(this, partial);
-                });
-
-            if (token.IsCancellationRequested)
-            {
-                DiagnosticLog.Write("thumbnail", $"生成キャンセル path={filePath}");
-                return;
-            }
-
-            if (sheet == null)
-            {
-                // 失敗の記録は必ず残る側へ。診断ログは既定で無効なので、Write では
-                // 「シークバーにサムネイルが出ない」の原因を後から追えない
-                DiagnosticLog.WriteFatal("thumbnail", $"生成失敗（Generate が null を返却） path={filePath}");
-                ThumbnailsReady?.Invoke(this, null);
-                return;
-            }
-
-            ThumbnailCacheStore.SaveIndex(sheet);
-            DiagnosticLog.Write("thumbnail", $"生成完了 path={filePath} count={sheet.Count} sheet={sheet.SheetPath}");
-            if (!token.IsCancellationRequested)
-                ThumbnailsReady?.Invoke(this, sheet);
-        }
+        long request = Interlocked.Increment(ref _requestId);
+        string version;
+        try { version = ChapterFileIdentity.GetVersionStamp(filePath); }
         catch (Exception ex)
         {
-            DiagnosticLog.WriteFatal("thumbnail", $"生成失敗（例外） path={filePath} ex={ex}");
-            if (!token.IsCancellationRequested)
-                ThumbnailsReady?.Invoke(this, null);
+            DiagnosticLog.Write("thumbnail", $"動画の変更情報を取得できない: {ex.Message}");
+            Publish(request, filePath, null, cts.Token);
+            return;
         }
+        var legacy = ThumbnailCacheStore.Load(filePath, out string? error, _cacheDirectory);
+        if (error != null) DiagnosticLog.Write("thumbnail", $"旧キャッシュ読込失敗: {error}");
+        if (legacy != null && legacy.SourceDurationSeconds != duration.TotalSeconds) legacy = null;
+        if (legacy != null) Publish(request, filePath, legacy, cts.Token);
+        if (duration <= TimeSpan.Zero || mediaWidth <= 0 || mediaHeight <= 0)
+        {
+            Publish(request, filePath, null, cts.Token);
+            return;
+        }
+        _ = Task.Run(() => ResolveAndGenerateAsync(request, filePath, version, duration.TotalSeconds, mediaWidth, mediaHeight, cts.Token));
+    }
+
+    private async Task ResolveAndGenerateAsync(long request, string filePath, string version, double duration, int width, int height,
+        CancellationToken token)
+    {
+        using var generationCancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
+        string working = Path.Combine(Path.GetTempPath(), "ensemble-thumbnail-" + Guid.NewGuid().ToString("N") + ".jpg");
+        Task<ThumbnailSheet?>? generation = null;
+        try
+        {
+            string? knownHash = ChapterFileIdentity.TryGetCachedHash(filePath, _identityCacheDirectory);
+            if (knownHash != null && ChapterFileIdentity.GetVersionStamp(filePath) == version)
+            {
+                var known = ThumbnailCacheStore.LoadContent(knownHash, out _, _cacheDirectory);
+                if (known != null)
+                {
+                    Publish(request, filePath, known, token);
+                    return;
+                }
+            }
+            var identity = knownHash == null ? ChapterFileIdentity.ResolveAsync(filePath, _identityCacheDirectory, token) : Task.FromResult(knownHash);
+            // 旧パスの画像と現在動画の内容一致は証明できないため、登録用には必ず現動画から生成する。
+            generation = Task.Run(() =>
+                {
+                    var result = ThumbnailGenerator.Generate(filePath, working, duration, width, height,
+                        DefaultTileWidth, generationCancellation.Token,
+                        onProgress: partial => Publish(request, filePath, partial, generationCancellation.Token));
+                    if (result != null) Publish(request, filePath, result, generationCancellation.Token);
+                    return result;
+                });
+            string hash = await identity.ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            if (ChapterFileIdentity.GetVersionStamp(filePath) != version) throw new IOException("識別待ち中に動画が変更された");
+            var cached = ThumbnailCacheStore.LoadContent(hash, out string? error, _cacheDirectory);
+            if (error != null) DiagnosticLog.Write("thumbnail", $"内容キャッシュ読込失敗: {error}");
+            if (cached != null)
+            {
+                generationCancellation.Cancel();
+                if (generation != null)
+                {
+                    try { await generation.ConfigureAwait(false); }
+                    catch (Exception ex) { DiagnosticLog.Write("thumbnail", $"既存キャッシュ使用、生成終了時: {ex.Message}"); }
+                }
+                Publish(request, filePath, cached, token);
+                return;
+            }
+            ThumbnailSheet? sheet = await generation.ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            if (sheet == null) throw new IOException("サムネイル生成に失敗した");
+            if (ChapterFileIdentity.GetVersionStamp(filePath) != version) throw new IOException("生成中に動画が変更された");
+            var saved = ThumbnailCacheStore.SaveContent(sheet, hash, filePath, _cacheDirectory);
+            Publish(request, filePath, saved, token);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            if (!token.IsCancellationRequested)
+            {
+                generationCancellation.Cancel();
+                if (generation != null)
+                {
+                    try { await generation.ConfigureAwait(false); }
+                    catch (Exception stopped) { DiagnosticLog.Write("thumbnail", $"失敗後の生成終了: {stopped.Message}"); }
+                }
+                Publish(request, filePath, null, token);
+                DiagnosticLog.WriteFatal("thumbnail", $"内容識別・サムネイル保存に失敗（既存キャッシュは保持）: {ex}");
+            }
+        }
+        finally
+        {
+            generationCancellation.Cancel();
+            if (generation != null)
+            {
+                try { await generation.ConfigureAwait(false); }
+                catch (Exception ex) { DiagnosticLog.Write("thumbnail", $"生成終了時: {ex.Message}"); }
+            }
+            try { File.Delete(working); } catch { }
+        }
+    }
+
+    private void Publish(long request, string path, ThumbnailSheet? sheet, CancellationToken token)
+    {
+        if (!token.IsCancellationRequested && request == CurrentRequestId)
+            ThumbnailsReady?.Invoke(this, new(request, path, sheet));
     }
 }

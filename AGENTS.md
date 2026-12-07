@@ -219,18 +219,22 @@ dotnet publish src/MultiTrackPlayer.UI/MultiTrackPlayer.UI.csproj -c Release -o 
   - `Pipeline/`: ffplay 型スレッド分離パイプライン。`DemuxThread` が `AVFormatContext` を唯一専有し、
     `VideoDecodeThread`/`AudioDecodeThread` が `VideoPacketQueue`/`AudioPacketQueue`（シーク世代・Flush/EOF
     番兵付き有界キュー）経由でデコードする。シークは `DemuxThread.RequestSeek` でコアレスされ非同期処理される。
+    要求時に旧世代の Put を失効させ、割り込み通知後に始まる満杯待ちも防ぐ。
     映像の書き込み戦略は sink（`IVideoFrameSink`）に委譲し、HW デコード時は `GpuFrameSink`（GPU 色変換）、
     SW デコード時は `CpuFrameSink`（`sws_scale`）を使う
   - `Decoding/VideoDecoder.cs`: 既定デコーダが D3D11VA 非対応なら、同一 codec_id の D3D11VA 対応デコーダ
     （AV1 なら内蔵 `av1`）を `avcodec_get_hw_config` で探して優先選択する（AV1 の SW フォールバック黒画面対策）
-  - `Rendering/`: GPU ゼロコピー描画の中核。`GpuDeviceContext`（描画・デコード共有の単一 D3D11 デバイス）、
-    `GpuFrameConverter`（`ID3D11VideoProcessor` による YCbCr→BGRA 変換）、`SwapChainVideoPresenter`
-    （映像子ウィンドウのスワップチェーンへ vsync Present）
+  - `Rendering/`: GPU描画の中核。`GpuDeviceContext`（デコード・色変換用D3D11デバイス）、
+    `GpuPresentationDevice`（同じアダプタ上の表示専用デバイス）、`GpuSharedFence`（両デバイス間のGPU待ち合わせ）、
+    `GpuFrameConverter`（YCbCr→BGRA変換）、`SwapChainVideoPresenter`（映像子ウィンドウへのvsync提示）、
+    `FrameWaitPolicy`（可視時の待機タイムアウトと最小化の区別）。DXGI提示とデコードで即時コンテキストを共有しない
   - `Video/`: 映像フレームリング。`GpuVideoFrameRing`（GPU 共有テクスチャ）/`VideoFrameRing`（CPU BGRA）と、
     スロット状態機械 `SlotSequencer`（Free/Writing/Ready/Leased・シーク世代・`TryLeaseDue`/`TryLeaseOldest`+
-    `ReturnLease` のリース方式）・due 選択 `FrameSelector` に分割されている
+    `ReturnLease` のリース方式。UI保持フレームをvoutへ貸す間は追加リースで保護）・due選択 `FrameSelector`・
+    変換前の遅延回復判定 `VideoCatchUpPolicy` に分割されている
   - `SeekEpoch.cs`: シーク世代。`DemuxThread.RequestSeek` が採番し、パケットキューの Flush 番兵・
-    パケット・映像リングのスロットに刻まれる。判定は常に等値。レビュー時の観点は
+    パケット・映像リングのスロットに刻まれる。現在世代との受理判定は等値。
+    キューの投入失効境界だけは要求済み世代の単調な下限として扱う。レビュー時の観点は
     `code-review` スキル の
     「6. シーク世代（`SeekEpoch`）の扱い」を参照
   - `Sync/PlaybackClock.cs`: audio-master クロック（mixer 出力サンプル軸のセグメントマップ）。
@@ -260,7 +264,10 @@ dotnet publish src/MultiTrackPlayer.UI/MultiTrackPlayer.UI.csproj -c Release -o 
   デコード・描画パイプライン本体は対象外。対象クラスの一覧は
   `code-review` スキル の
   「5. テスト可能性の設計」を単一の情報源とする（二重管理で食い違わせないため）
-- チャプター永続化: `%APPDATA%\MultiTrackPlayer\chapters\{MD5}.json`
+- チャプター永続化: `%APPDATA%\MultiTrackPlayer\chapters\sha256-{内容ハッシュ}.json`。
+  旧パスMD5のJSONは移行・取り込み用に保持し、`.migrated`で移行済みを記録する。
+  `ChapterPersistenceSession`が編集と識別完了の保存先切替を管理する。
+  `ChapterFileIdentity`/`ChapterIdentityJob`はバックグラウンドで識別し、呼出元の操作コンテキストへ戻す。
 - キーバインド設定: `%APPDATA%\MultiTrackPlayer\keybindings.json`
 - ファイルオープン（`avformat_open_input`/`avformat_find_stream_info`）は UI スレッドで同期実行される
   （3-4GB ファイルで数百ms かかることがある。非同期化は未対応・既知の TODO）

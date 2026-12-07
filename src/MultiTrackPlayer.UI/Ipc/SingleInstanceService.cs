@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
@@ -78,6 +80,11 @@ public static class SingleInstanceService
         {
             using var client = new NamedPipeClientStream(".", PipeName, PipeDirection.Out);
             client.Connect(timeoutMs);
+            // Explorerから起動された後発側の前面化権限を、接続先の既存プロセスだけへ渡す。
+            // 送信後では受信側のActivateに間に合わないため、パスを書き込む前に行う。
+            if (!GetNamedPipeServerProcessId(client.SafePipeHandle, out uint serverProcessId) ||
+                !AllowSetForegroundWindow(serverProcessId))
+                DiagnosticLog.Write("focus", $"既存インスタンスへの前面化許可を渡せなかった error={Marshal.GetLastWin32Error()}");
             using var writer = new StreamWriter(client, Encoding.UTF8) { AutoFlush = true };
             foreach (var path in filePaths)
                 writer.WriteLine(path);
@@ -94,6 +101,13 @@ public static class SingleInstanceService
     /// <returns>待受ループの Task。アプリ終了時に完了を待つために使う。</returns>
     public static Task StartListening(Action<string[]> onFilesReceived, CancellationToken cancellationToken)
         => Task.Run(() => ListenLoopAsync(onFilesReceived, cancellationToken), cancellationToken);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint serverProcessId);
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool AllowSetForegroundWindow(uint processId);
 
     private static async Task ListenLoopAsync(Action<string[]> onFilesReceived, CancellationToken cancellationToken)
     {

@@ -38,6 +38,14 @@ public sealed class TestMediaFixture : IDisposable
     public string SmallGopVideo =>
         GetOrCreate("small-gop", TimeSpan.FromSeconds(6), audioTrackCount: 1, gopSize: 5);
 
+    /// <summary>EOFで1枚だけの映像も保持できることを検証する短い動画。</summary>
+    public string SingleFrameVideo => GetOrCreate("single-frame", TimeSpan.FromSeconds(0.04),
+        audioTrackCount: 1, videoDuration: TimeSpan.FromSeconds(0.04));
+
+    /// <summary>先頭0.4秒だけに映像があり音声は12秒。映像パケットが来ない間の先読み解放を検証する。</summary>
+    public string ShortVideoWithLongAudio => GetOrCreate("short-video-long-audio", TimeSpan.FromSeconds(12),
+        audioTrackCount: 1, videoDuration: TimeSpan.FromSeconds(0.4));
+
     /// <summary>
     /// 音声 6 秒に対して<b>映像は先頭 0.4 秒だけ</b>のファイル。
     /// </summary>

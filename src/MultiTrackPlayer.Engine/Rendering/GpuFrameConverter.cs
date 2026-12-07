@@ -99,7 +99,7 @@ public sealed class GpuFrameConverter : IDisposable
         };
         videoContext.VideoProcessorBlt(_processor!, outputView, outputFrame: 0, new[] { stream }).CheckError();
 
-        // 共有テクスチャへの書き込みを別デバイスから確実に読めるようフラッシュする。
+        // 共有テクスチャへの命令を送信する。voutとの完了順序はリングのGPUフェンスで保証する。
         _gpu.ImmediateContext.Flush();
     }
 

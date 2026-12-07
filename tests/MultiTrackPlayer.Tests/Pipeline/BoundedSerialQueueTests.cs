@@ -270,6 +270,71 @@ public sealed class BoundedSerialQueueTests
     }
 
     [Fact]
+    public async Task SeekInterrupt_RejectsOldPut_ThatStartsAfterNotification()
+    {
+        var q = new BoundedSerialQueue<int>(maxCount: 1);
+        Assert.True(q.Put(1, E0));
+        // demux が保留要求を確認した直後に UI がシークし、その後で Put に入る順序。
+        q.AbortPutWaiters(E(1));
+        var put = Task.Run(() => q.Put(2, E0));
+        try
+        {
+            Assert.False(await put.WaitAsync(TimeSpan.FromSeconds(1)));
+        }
+        finally { q.Close(); await put.WaitAsync(TimeSpan.FromSeconds(3)); }
+    }
+
+    [Fact]
+    public void SeekInterrupt_RejectsOldPut_EvenWithFreeCapacity()
+    {
+        var q = new BoundedSerialQueue<int>(maxCount: 4);
+        q.AbortPutWaiters(E(1));
+        Assert.False(q.Put(1, E0));
+        Assert.Equal(0, q.Count);
+        Assert.True(q.Flush(E(1)));
+        Assert.True(q.Put(2, E(1)));
+    }
+
+    [Fact]
+    public void SeekInterrupt_NewerRequestSurvivesOlderFlushAndNotification()
+    {
+        var q = new BoundedSerialQueue<int>(maxCount: 8);
+        q.AbortPutWaiters(E(2));
+        q.AbortPutWaiters(E(1)); // ロック外の通知が逆順になっても巻き戻さない。
+        Assert.True(q.Flush(E(1))); // 処理中だった古いシークの完了。
+        Assert.False(q.Put(1, E(1)));
+        Assert.True(q.Flush(E(2)));
+        Assert.True(q.Put(2, E(2)));
+    }
+
+    [Fact]
+    public async Task SeekInterrupt_UnblocksPut_AlreadyWaiting()
+    {
+        var q = new BoundedSerialQueue<int>(maxCount: 1);
+        Assert.True(q.Put(1, E0));
+        using var entered = new ManualResetEventSlim();
+        var put = Task.Run(() => { entered.Set(); return q.Put(2, E0); });
+        try
+        {
+            Assert.True(entered.Wait(3000));
+            q.AbortPutWaiters(E(1));
+            Assert.False(await put.WaitAsync(TimeSpan.FromSeconds(3)));
+        }
+        finally { q.Close(); await put.WaitAsync(TimeSpan.FromSeconds(3)); }
+    }
+
+    [Fact]
+    public void SeekInterrupt_DelayedNotificationAfterFlush_AllowsCurrentEpoch()
+    {
+        var q = new BoundedSerialQueue<int>(maxCount: 4);
+        Assert.True(q.Flush(E(2)));
+        q.AbortPutWaiters(E(2));
+        q.AbortPutWaiters(E(1));
+        Assert.False(q.Put(1, E0));
+        Assert.True(q.Put(2, E(2)));
+    }
+
+    [Fact]
     public void AbortPutWaiters_DoesNotAffect_SubsequentPut()
     {
         // Arrange: 誰も待っていない状態で Abort（demux がブロックしていないタイミングのシーク）

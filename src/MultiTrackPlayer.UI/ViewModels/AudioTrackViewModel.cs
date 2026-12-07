@@ -12,7 +12,7 @@ public partial class AudioTrackViewModel : ObservableObject
     [ObservableProperty] private int _trackNumber;
     [ObservableProperty] private bool _isMuted;
     [ObservableProperty] private bool _isSolo;
-    [ObservableProperty] private double _volume = 100.0;
+    [ObservableProperty] private double _volume = AudioVolume.DefaultPercent;
 
     public AudioTrackViewModel(AudioTrackInfo info, Action<int, float> setVolume)
     {

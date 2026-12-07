@@ -33,7 +33,7 @@ public unsafe sealed class AudioPacketQueue
     /// <summary>戻り値の意味は <see cref="BoundedSerialQueue{T}.Flush"/> を参照（false は呼び出し規約違反）。</summary>
     public bool Flush(SeekEpoch epoch) => _queue.Flush(epoch);
     public void PutEof(SeekEpoch epoch) => _queue.PutEof(epoch);
-    public void AbortPutWaiters() => _queue.AbortPutWaiters();
+    public void AbortPutWaiters(SeekEpoch requestedEpoch) => _queue.AbortPutWaiters(requestedEpoch);
 
     public bool PutMove(AVPacket* src, int trackIndex, SeekEpoch epoch)
     {
