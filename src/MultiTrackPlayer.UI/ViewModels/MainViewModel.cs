@@ -71,6 +71,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
         Engine.StateChanged += (_, _) =>
             Application.Current.Dispatcher.BeginInvoke(() => PlaybackState = Engine.State);
         Engine.PlaybackEnded += (_, _) => OnPlaybackEnded();
+        Engine.ChaptersChanged += (_, _) => Application.Current.Dispatcher.BeginInvoke(() =>
+        {
+            if (!_isDisposed) RefreshChapters();
+        });
         // 音声出力が異常停止すると、音が消えるだけでなく audio-master クロックも止まるため
         // 映像まで停止する。原因が分からないままフリーズしたように見えるので必ず画面に出す
         Engine.PlaybackFailed += (_, message) =>
@@ -81,8 +85,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 if (_isDisposed) return;
                 ShowOsd(message);
             });
-        Thumbnails.ThumbnailsReady += (_, sheet) =>
-            Application.Current.Dispatcher.Invoke(() => ThumbnailSheet = sheet);
+        Thumbnails.ThumbnailsReady += (_, update) => Application.Current.Dispatcher.Invoke(() =>
+        {
+            if (!_isDisposed && update.RequestId == Thumbnails.CurrentRequestId && CurrentMedia?.FilePath == update.FilePath)
+                ThumbnailSheet = update.Sheet;
+        });
         Engine.StatisticsUpdated += (_, stats) =>
         {
             int total = stats.DroppedFrames + stats.DisplayedFrames;
@@ -433,6 +440,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     /// </summary>
     private void ResetMediaState()
     {
+        Thumbnails.Cancel();
         CurrentMedia = null;
         Duration = TimeSpan.Zero;
         Position = TimeSpan.Zero;
@@ -562,6 +570,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         RefreshChapters();
         Engine.Play();
         ShowOsd(System.IO.Path.GetFileName(path));
+        _ = Engine.ResolveChapterIdentityAsync();
     }
 
     /// <summary>シークバーのマーカーを作る。算出（比率・範囲の丸め）は
@@ -760,6 +769,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         // 破棄後にティックが後追いで発生し、閉じたウィンドウのバインド先を触るのを防ぐ
         _osdTimer.Stop();
         _uiResponsivenessProbe.Dispose();
+        Thumbnails.Cancel();
         // ネイティブ資源の解放を含むため例外を投げうる。ここで漏らすとウィンドウを
         // 閉じている最中にアプリが落ちるので、記録に留めて終了処理は続行する
         try { Engine.Dispose(); }

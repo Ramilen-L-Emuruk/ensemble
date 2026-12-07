@@ -239,6 +239,9 @@ public unsafe class MediaEngine : IMediaEngine
     }
     private double _playbackSpeed = 1.0;
     private List<ChapterInfo> _chapters = new();
+    private ChapterPersistenceSession? _chapterSession;
+    private CancellationTokenSource? _chapterIdentityCancellation;
+    public event EventHandler? ChaptersChanged;
     // 映像の1フレーム時間（秒）: due 判定・プリロール猶予・フレームドロップ閾値に使用
     private double _videoFrameDuration = 1.0 / 30.0;
     // フレームドロップ統計（100フレームごとに StatisticsUpdated イベントで通知）
@@ -449,6 +452,10 @@ public unsafe class MediaEngine : IMediaEngine
     /// </summary>
     public void Close()
     {
+        _chapterSession = null;
+        _chapterIdentityCancellation?.Cancel();
+        _chapterIdentityCancellation?.Dispose();
+        _chapterIdentityCancellation = null;
         Stop();
         DisposeDecoders();
     }
@@ -525,7 +532,11 @@ public unsafe class MediaEngine : IMediaEngine
             chapters.Add(new ChapterInfo(i, title, TimeSpan.FromSeconds(startSec), IsUserDefined: false));
         }
 
-        var userChapters = UserChapterStore.Load(filePath, chapters.Count, out string? chapterLoadError);
+        var userChapters = UserChapterStore.Load(filePath, chapters.Count, out string? chapterLoadError, out string? legacyRevision);
+        bool hadLegacyChapters = UserChapterStore.HasSavedChapters(filePath);
+        var legacyWriter = new LegacyChapterWriter(filePath, legacyRevision);
+        _chapterSession = new ChapterPersistenceSession(hadLegacyChapters, legacyWriter.Save, markMigrated: legacyWriter.MarkMigrated);
+        _chapterIdentityCancellation = new CancellationTokenSource();
         if (chapterLoadError != null)
             DiagnosticLog.WriteFatal("chapter", $"保存済みチャプターを読めなかった（.bak へ退避した）: {chapterLoadError}");
         chapters.AddRange(userChapters);
@@ -1496,6 +1507,36 @@ public unsafe class MediaEngine : IMediaEngine
 
     public IReadOnlyList<ChapterInfo> GetChapters() => _chapters;
 
+    /// <summary>UIの操作スレッドから呼び、識別完了後も同じコンテキストで編集・保存先切替を直列化する。</summary>
+    public Task ResolveChapterIdentityAsync()
+    {
+        var session = _chapterSession;
+        var media = _currentMedia;
+        if (session == null || media == null || _chapterIdentityCancellation == null) return Task.CompletedTask;
+        var token = _chapterIdentityCancellation.Token;
+        return ChapterIdentityJob.RunAsync(media.FilePath, token, hash =>
+        {
+            if (token.IsCancellationRequested || !ReferenceEquals(session, _chapterSession)) return;
+            var user = session.Resolve(hash, _chapters.Where(c => c.IsUserDefined).ToArray());
+            ReplaceUserChapters(user);
+            DiagnosticLog.Write("chapter", "内容キーによるチャプター識別完了");
+        });
+    }
+
+    public void ImportUserChapters(string sourcePath)
+    {
+        if (_chapterSession == null) throw new InvalidOperationException("動画を開いてください");
+        var merged = _chapterSession.Import(sourcePath, _chapters.Where(c => c.IsUserDefined).ToArray());
+        ReplaceUserChapters(merged);
+    }
+
+    private void ReplaceUserChapters(IReadOnlyList<ChapterInfo> user)
+    {
+        _chapters = _chapters.Where(c => !c.IsUserDefined).Concat(user).OrderBy(c => c.StartTime)
+            .Select((c, i) => c with { Index = i }).ToList();
+        ChaptersChanged?.Invoke(this, EventArgs.Empty);
+    }
+
     public void JumpToChapter(int index)
     {
         if (index < 0 || index >= _chapters.Count) return;
@@ -1535,8 +1576,8 @@ public unsafe class MediaEngine : IMediaEngine
     private void SaveUserChapters()
     {
         if (_currentMedia == null) return;
-        if (!UserChapterStore.Save(_currentMedia.FilePath, _chapters, out string? error))
-            DiagnosticLog.WriteFatal("chapter", $"チャプターの保存に失敗: {error}");
+        try { _chapterSession?.Save(_chapters.Where(c => c.IsUserDefined).ToArray()); }
+        catch (Exception ex) { DiagnosticLog.WriteFatal("chapter", $"チャプターの保存に失敗（編集内容と旧形式を保持）: {ex}"); }
     }
 
     public ChapterInfo? FindUserChapterNear(TimeSpan position, TimeSpan tolerance)

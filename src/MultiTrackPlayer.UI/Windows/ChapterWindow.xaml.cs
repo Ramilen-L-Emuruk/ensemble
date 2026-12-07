@@ -24,6 +24,26 @@ public partial class ChapterWindow : Window
         Hide();
     }
 
+    private void Import_Click(object sender, RoutedEventArgs e)
+    {
+        if (_vm.Engine.CurrentMedia == null) return;
+        var media = _vm.Engine.CurrentMedia;
+        try
+        {
+            var dialog = new ChapterImportWindow(new ChapterContentStore().GetImportCandidates()) { Owner = this };
+            if (dialog.ShowDialog() != true || dialog.SelectedPath == null) return;
+            // モーダル表示中でも連続再生によって動画が変わりうる。
+            if (!ReferenceEquals(media, _vm.Engine.CurrentMedia))
+            {
+                MessageBox.Show(this, "動画が切り替わったため、取り込みを中止した。", "チャプター");
+                return;
+            }
+            _vm.Engine.ImportUserChapters(dialog.SelectedPath);
+            _vm.RefreshChapters();
+        }
+        catch (Exception ex) { MessageBox.Show(this, ex.Message, "チャプターを取り込めなかった", MessageBoxButton.OK, MessageBoxImage.Warning); }
+    }
+
     private void ChapterList_MouseDoubleClick(object sender, MouseButtonEventArgs e)
     {
         if (ChapterList.SelectedItem is ChapterViewModel cvm)
