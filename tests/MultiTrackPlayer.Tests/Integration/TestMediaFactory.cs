@@ -426,6 +426,11 @@ internal static unsafe class TestMediaFactory
     {
         foreach (Packet encoded in ctx.EncodeFrame(frame!, packet))
         {
+            // x264のduration=0をそのままMP4へ渡すと、最後のサンプルが長さ0になり読み出されない。
+            // この生成器は固定fps、TimeBase=1/fpsなので映像1枚の長さは1。
+            AVStream* rawStream = stream;
+            if (rawStream->codecpar->codec_type == AVMediaType.Video && encoded.Duration == 0)
+                encoded.Duration = 1;
             encoded.StreamIndex = stream.Index;
             encoded.RescaleTimestamp(ctx.TimeBase, stream.TimeBase);
             fc.InterleavedWritePacket(encoded);

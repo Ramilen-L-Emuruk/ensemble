@@ -16,12 +16,14 @@ public unsafe sealed class VideoPacketQueue
     }
 
     public SeekEpoch Epoch => _queue.Epoch;
+    /// <summary>待機前の任意の先読みを打ち切るための瞬間値。状態遷移の保証には使わない。</summary>
+    internal int Count => _queue.Count;
     public bool IsClosed => _queue.IsClosed;
     public bool Close() => _queue.Close();
     /// <summary>戻り値の意味は <see cref="BoundedSerialQueue{T}.Flush"/> を参照（false は呼び出し規約違反）。</summary>
     public bool Flush(SeekEpoch epoch) => _queue.Flush(epoch);
     public void PutEof(SeekEpoch epoch) => _queue.PutEof(epoch);
-    public void AbortPutWaiters() => _queue.AbortPutWaiters();
+    public void AbortPutWaiters(SeekEpoch requestedEpoch) => _queue.AbortPutWaiters(requestedEpoch);
 
     /// <summary>src の中身の所有権を取って投入する。Close 済みで投入できなかった場合は自分で解放する。</summary>
     public bool PutMove(AVPacket* src, SeekEpoch epoch)

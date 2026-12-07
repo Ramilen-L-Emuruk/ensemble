@@ -18,21 +18,22 @@ public enum PresentOutcome
     RepeatedFailure,
 }
 
+public enum FrameWaitOutcome { Ready, TimedOut, Recreate, Failed }
+
 /// <summary>
 /// 映像子ウィンドウ（HWND）に D3D11 スワップチェーンを張り、GPU リングのスロットテクスチャを
-/// バックバッファへコピーして vsync Present する（案Y・段階1）。D3DImage / DWM 合成を経由しないため、
-/// 提示レートが vsync（frame latency waitable object）で安定し、CompositionTarget.Rendering のジッタに
-/// 起因するフレーム間引きが原理的に消える。
+/// バックバッファへコピーしてvsync Presentする。WPFのCompositionTarget.Renderingから独立して動作する。
+/// DWMやドライバの待ちは起こり得るため、待機と描画時間を診断ログへ記録する。
 ///
 /// バックバッファは映像サイズで確保し、ウィンドウへの表示は <see cref="Scaling.Stretch"/> に委ねる。
 /// アスペクト維持のレターボックスは swapchain 側では行わず、映像子ウィンドウ（<c>VideoHost</c>）自体を
 /// 映像アスペクト比の矩形へリサイズ・中央配置する方式（<c>MainWindow.ComputeLetterbox</c>）で対応済み。
 ///
-/// スレッド契約: 生成は所有スレッド（MediaEngine）から。<see cref="WaitForVBlank"/>・<see cref="Render"/>・
+/// スレッド契約: 生成は所有スレッド（MediaEngine）から。<see cref="WaitForFrame"/>・<see cref="Render"/>・
 /// <see cref="ClearBackBuffer"/>・<see cref="TryPresent"/> は vout スレッドから呼ぶ。
 /// <see cref="Dispose"/> も <b>vout スレッド自身</b>が自分の finally で呼ぶ（停止待ちがタイムアウトしても
-/// メインから破棄しないための設計。<c>MediaEngine.StopVideoOutput</c> 参照）。D3D11 デバイスは
-/// <see cref="GpuDeviceContext"/>（SetMultithreadProtected(true)）を共有する。
+/// メインから破棄しないための設計。<c>MediaEngine.StopVideoOutput</c> 参照）。同じアダプタ上の表示専用
+/// デバイスを持ち、デコード側とは共有テクスチャとGPUフェンスで受け渡す。
 /// </summary>
 public sealed class SwapChainVideoPresenter : IDisposable
 {
@@ -49,8 +50,20 @@ public sealed class SwapChainVideoPresenter : IDisposable
 
     private const uint WaitFailed = 0xFFFFFFFF;
 
-    private readonly GpuDeviceContext _gpu;
-    private IDXGISwapChain2 _swapChain;
+    private ID3D11Device _device = null!;
+    private ID3D11DeviceContext _context = null!;
+    private GpuPresentationDevice? _presentationDevice;
+    private readonly FrameWaitPolicy _waitPolicy = new();
+    private readonly IntPtr _hwnd;
+    private readonly int _width;
+    private readonly int _height;
+    private GpuSharedFence? _readFence;
+    private ID3D11Fence? _writeFence;
+    private ID3D11DeviceContext4? _fenceContext;
+    private readonly Dictionary<int, (long Version, ID3D11Texture2D Texture)> _sharedTextures = new();
+    private long _lastWaitTimeoutLogTicks;
+    private bool _readNeedsSignal;
+    private IDXGISwapChain2 _swapChain = null!;
     // FrameLatencyWaitableObject は呼び出し側が CloseHandle する責任を持つ（swapChain の Dispose では閉じない）
     private IntPtr _waitableHandle;
     // 連続失敗が始まった時刻（0 なら失敗していない）。Environment.TickCount64 基準
@@ -61,58 +74,97 @@ public sealed class SwapChainVideoPresenter : IDisposable
     // 黒塗り用の RenderTargetView。バックバッファのポインタをキーに使い回す（毎 vsync 生成しない）
     private readonly Dictionary<IntPtr, ID3D11RenderTargetView> _clearViews = new();
 
-    public SwapChainVideoPresenter(GpuDeviceContext gpu, IntPtr hwnd, int videoWidth, int videoHeight)
+    public SwapChainVideoPresenter(GpuDeviceContext gpu, GpuVideoFrameRing ring, IntPtr hwnd, int videoWidth, int videoHeight)
     {
-        _gpu = gpu ?? throw new ArgumentNullException(nameof(gpu));
+        ArgumentNullException.ThrowIfNull(gpu);
+        _hwnd = hwnd;
+        _width = videoWidth;
+        _height = videoHeight;
+        try
+        {
+            // 同じアダプタの別デバイス。DXGI操作とデコードで即時コンテキストを共有しない。
+            _presentationDevice = new GpuPresentationDevice(gpu);
+            _device = _presentationDevice.Device;
+            _context = _presentationDevice.Context;
+            _readFence = new GpuSharedFence(_device, _context);
+            _fenceContext = _context.QueryInterface<ID3D11DeviceContext4>();
+            _writeFence = ring.ConnectPresentationDevice(_device, _readFence);
+            CreateSwapChain();
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
+    }
 
-        using var dxgiDevice = _gpu.Device.QueryInterface<IDXGIDevice>();
+    private void CreateSwapChain()
+    {
+        using var dxgiDevice = _device.QueryInterface<IDXGIDevice>();
         using var adapter = dxgiDevice.GetAdapter();
         using var factory = adapter.GetParent<IDXGIFactory2>();
-
         var desc = new SwapChainDescription1
         {
-            Width = (uint)videoWidth,
-            Height = (uint)videoHeight,
+            Width = (uint)_width, Height = (uint)_height,
             Format = Format.B8G8R8A8_UNorm,
-            Stereo = false,
             SampleDescription = new SampleDescription(1, 0),
-            BufferUsage = Usage.RenderTargetOutput,
-            BufferCount = BufferCount,
-            Scaling = Scaling.Stretch,
-            SwapEffect = SwapEffect.FlipDiscard,
-            AlphaMode = AlphaMode.Ignore,
-            Flags = SwapChainFlags.FrameLatencyWaitableObject,
+            BufferUsage = Usage.RenderTargetOutput, BufferCount = BufferCount,
+            Scaling = Scaling.Stretch, SwapEffect = SwapEffect.FlipDiscard,
+            AlphaMode = AlphaMode.Ignore, Flags = SwapChainFlags.FrameLatencyWaitableObject,
         };
-
-        using var swapChain1 = factory.CreateSwapChainForHwnd(_gpu.Device, hwnd, desc);
+        using var swapChain1 = factory.CreateSwapChainForHwnd(_device, _hwnd, desc);
         _swapChain = swapChain1.QueryInterface<IDXGISwapChain2>();
-
-        // 1フレームだけ先行させる（低レイテンシ）。waitable object で vsync ごとに 1 回だけ起床する。
         _swapChain.MaximumFrameLatency = 1;
         _waitableHandle = _swapChain.FrameLatencyWaitableObject;
+        factory.MakeWindowAssociation(_hwnd, WindowAssociationFlags.IgnoreAltEnter);
+        DiagnosticLog.Write("d3dPresenter", $"swapchain 生成 {_width}x{_height}（表示専用D3D11デバイス）");
+    }
 
-        // DXGI 既定の Alt+Enter フルスクリーン遷移は無効化（フルスクリーンは WPF 側で制御する）。
-        factory.MakeWindowAssociation(hwnd, WindowAssociationFlags.IgnoreAltEnter);
-
-        DiagnosticLog.Write("d3dPresenter", $"swapchain 生成 {videoWidth}x{videoHeight}");
+    private void RecreateSwapChain()
+    {
+        long started = Environment.TickCount64;
+        DiagnosticLog.Write("d3dPresenter", "待機信号が戻らないため専用表示のスワップチェーンを再生成する");
+        DisposeClearViews();
+        // 同じHWNDに作り直す前に、旧バックバッファへの参照と遅延解放を処理する。
+        _context.ClearState();
+        _swapChain.Dispose();
+        _swapChain = null!;
+        _context.Flush();
+        CloseWaitHandle();
+        CreateSwapChain();
+        DiagnosticLog.Write("d3dPresenter", $"専用表示の再生成完了 所要={Environment.TickCount64 - started}ms");
     }
 
     /// <summary>
     /// 次の提示可能タイミング（vsync）まで待つ。UI 合成に依存しない安定した提示ペースを得るための待機点。
     /// </summary>
     /// <returns>
-    /// 待機が成立した場合 true。待機オブジェクトが壊れて待てなくなった場合 false
-    /// （そのまま回すと無待機のビジーループになるため、呼び出し側は畳むこと）。
+    /// 信号・タイムアウト・失敗を区別する。タイムアウトでは描画せず再待機し、停止要求も再評価する。
     /// </returns>
-    public bool TryWaitForVBlank()
+    public FrameWaitOutcome WaitForFrame()
     {
-        if (_waitableHandle == IntPtr.Zero) return true;
+        if (_waitableHandle == IntPtr.Zero) return FrameWaitOutcome.Ready;
 
-        uint waitResult = WaitForSingleObjectEx(_waitableHandle, 1000, false);
-        // WAIT_TIMEOUT はここでは異常扱いにしない。ウィンドウ最小化や合成状態の変化で
-        // 信号が来なくなることは正常に起こりうるため、これで映像出力を畳むと新たな不具合になる。
-        // 提示が本当に壊れているかどうかは TryPresent 側が経過時間で判定する
-        if (waitResult != WaitFailed) return true;
+        uint waitResult = WaitForSingleObjectEx(_waitableHandle, 50, false);
+        if (waitResult == 0) return _waitPolicy.Observe(true, true, Environment.TickCount64);
+        if (waitResult == 258) // WAIT_TIMEOUT: 描画せず再待機。停止要求も50msごとに評価できる。
+        {
+            long now = Environment.TickCount64;
+            if (now - _lastWaitTimeoutLogTicks >= 1000)
+            {
+                _lastWaitTimeoutLogTicks = now;
+                DiagnosticLog.Write("d3dPresenter", "表示待機が50msでタイムアウト（描画を保留して再待機）");
+            }
+            var outcome = _waitPolicy.Observe(false,
+                IsWindowVisible(_hwnd) && !IsIconic(GetAncestor(_hwnd, 2)), now);
+            if (outcome == FrameWaitOutcome.Recreate)
+            {
+                RecreateSwapChain();
+                // 新しい待機オブジェクトの信号を受けてから描画する。デバイス・フェンス・リースは維持。
+                return FrameWaitOutcome.TimedOut;
+            }
+            return outcome;
+        }
 
         // WAIT_FAILED を素通りさせると待機なしでループが回り、CPU を 1 コア占有しながら
         // 誰にも気づかれない状態になる（記録も残らない）
@@ -122,18 +174,46 @@ public sealed class SwapChainVideoPresenter : IDisposable
             DiagnosticLog.WriteFatal("d3dPresenter",
                 $"vsync 待機に失敗（映像提示を停止） Win32 error={Marshal.GetLastWin32Error()}");
         }
-        return false;
+        return FrameWaitOutcome.Failed;
     }
 
     /// <summary>リングのスロットテクスチャ（BGRA・映像サイズ）をバックバッファへコピーする。</summary>
     public void Render(GpuVideoFrameRing ring, int slotIndex)
     {
-        ID3D11Texture2D? src = ring.GetSlotTexture(slotIndex);
-        if (src == null) return;
+        var (handle, version) = ring.GetSharedTexture(slotIndex);
+        if (!_sharedTextures.TryGetValue(slotIndex, out var cached) || cached.Version != version)
+        {
+            var opened = _device.OpenSharedResource<ID3D11Texture2D>(handle);
+            cached.Texture?.Dispose();
+            cached = (version, opened);
+            _sharedTextures[slotIndex] = cached;
+        }
 
         // FLIP モデルでは Present ごとにバックバッファが入れ替わるため、コピー直前に index 0 を取得する。
         using ID3D11Texture2D backBuffer = _swapChain.GetBuffer<ID3D11Texture2D>(0);
-        _gpu.ImmediateContext.CopyResource(backBuffer, src);
+        _fenceContext!.Wait(_writeFence!, ring.GetWriteValue(slotIndex));
+        _readNeedsSignal = true;
+        _context.CopyResource(backBuffer, cached.Texture);
+        // GPUが読み終わる前にリースを返して、デコード側の上書きを許さない。
+        ring.SetReadValue(slotIndex, _readFence!.Signal());
+        _readNeedsSignal = false;
+    }
+
+    /// <summary>例外でも発行済み読み取りの後ろへフェンスを置き、リースを安全に返せるようにする。</summary>
+    internal bool TryFinishRead(GpuVideoFrameRing ring, int slotIndex)
+    {
+        if (!_readNeedsSignal) return true;
+        try
+        {
+            ring.SetReadValue(slotIndex, _readFence!.Signal());
+            _readNeedsSignal = false;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            DiagnosticLog.WriteFatal("d3dPresenter", $"読み取り完了のフェンスを発行できなかった: {ex.Message}");
+            return IsDeviceLost;
+        }
     }
 
     /// <summary>
@@ -150,7 +230,7 @@ public sealed class SwapChainVideoPresenter : IDisposable
     public void ClearBackBuffer()
     {
         using ID3D11Texture2D backBuffer = _swapChain.GetBuffer<ID3D11Texture2D>(0);
-        _gpu.ImmediateContext.ClearRenderTargetView(
+        _context.ClearRenderTargetView(
             GetOrCreateClearView(backBuffer), new Color4(0.0f, 0.0f, 0.0f, 1.0f));
     }
 
@@ -182,7 +262,7 @@ public sealed class SwapChainVideoPresenter : IDisposable
             }
         }
 
-        ID3D11RenderTargetView view = _gpu.Device.CreateRenderTargetView(backBuffer);
+        ID3D11RenderTargetView view = _device.CreateRenderTargetView(backBuffer);
         _clearViews[key] = view;
         return view;
     }
@@ -242,7 +322,7 @@ public sealed class SwapChainVideoPresenter : IDisposable
     }
 
     /// <summary>
-    /// 共有 D3D11 デバイスが失われているか。<see cref="Render"/> や <see cref="ClearBackBuffer"/> が
+    /// 表示用 D3D11 デバイスが失われているか。<see cref="Render"/> や <see cref="ClearBackBuffer"/> が
     /// 例外を投げた場合に、その原因がデバイス喪失なのか別の不具合なのかを切り分けるために使う
     /// （切り分けずにデバイス喪失と断定すると、ユーザーと開発者の両方を誤った原因へ誘導する）。
     /// </summary>
@@ -252,7 +332,7 @@ public sealed class SwapChainVideoPresenter : IDisposable
         {
             try
             {
-                return _gpu.Device.DeviceRemovedReason.Failure;
+                return _device.DeviceRemovedReason.Failure;
             }
             catch (Exception ex)
             {
@@ -272,7 +352,7 @@ public sealed class SwapChainVideoPresenter : IDisposable
     {
         try
         {
-            return $"0x{_gpu.Device.DeviceRemovedReason.Code:X8}";
+            return $"0x{_device.DeviceRemovedReason.Code:X8}";
         }
         catch (Exception ex)
         {
@@ -283,10 +363,26 @@ public sealed class SwapChainVideoPresenter : IDisposable
     public void Dispose()
     {
         DisposeClearViews();
+        foreach (var entry in _sharedTextures.Values) entry.Texture.Dispose();
+        _sharedTextures.Clear();
+        _readFence?.Dispose();
+        _readFence = null;
+        _writeFence?.Dispose();
+        _writeFence = null;
+        _fenceContext?.Dispose();
+        _fenceContext = null;
         _swapChain?.Dispose();
         _swapChain = null!;
-        // Microsoft のドキュメントが CloseHandle を明示的に要求している。閉じないと
-        // ファイルを開くたびに 1 ハンドル漏れ、プロセス寿命で積み上がる
+        CloseWaitHandle();
+        _presentationDevice?.Dispose();
+        _presentationDevice = null;
+        _context = null!;
+        _device = null!;
+    }
+
+    private void CloseWaitHandle()
+    {
+        // 待機ハンドルは再生成時にも旧オブジェクトの分を閉じる。
         if (_waitableHandle != IntPtr.Zero)
         {
             if (!CloseHandle(_waitableHandle))
@@ -298,6 +394,17 @@ public sealed class SwapChainVideoPresenter : IDisposable
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint WaitForSingleObjectEx(IntPtr hHandle, uint dwMilliseconds, bool bAlertable);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsWindowVisible(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsIconic(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

@@ -27,6 +27,7 @@ public sealed class SlotSequencer
     {
         public SlotState State = SlotState.Free;
         public double PtsSeconds;
+        public int LeaseCount;
         /// <summary>このスロットに書かれたフレームが属するシーク世代。</summary>
         public SeekEpoch Epoch;
         // 破棄時にまだ他スレッドが参照していて即解放できなかったスロットに立つ。
@@ -206,6 +207,7 @@ public sealed class SlotSequencer
                 }
 
             _slots[chosen].State = SlotState.Leased;
+            _slots[chosen].LeaseCount = 1;
             // drop で Free になったスロットを、Free 待ちでブロック中の BeginWrite（デコードスレッド）へ通知する。
             // これが無いと、一時停止中にリングが満杯化 → 再生再開後の drop で Free ができても寝ている BeginWrite が
             // 起床せず、デコードが再開しないまま映像が固まる（他の状態遷移は PulseAll するのに TryLeaseDue だけ抜けていた）。
@@ -286,6 +288,7 @@ public sealed class SlotSequencer
             if (chosen < 0) { slotIndex = -1; ptsSeconds = 0; return false; }
 
             _slots[chosen].State = SlotState.Leased;
+            _slots[chosen].LeaseCount = 1;
             slotIndex = chosen;
             ptsSeconds = _slots[chosen].PtsSeconds;
             return true;
@@ -293,9 +296,20 @@ public sealed class SlotSequencer
     }
 
     /// <summary>
-    /// リース中のスロットを Free に戻す。破棄時に遅延解放が予約されていれば、ロック内で解放コールバックを
-    /// 呼んでペイロードも解放する。リース中でなければ何もしない。
+    /// UIとvoutが同じ保持フレームを読むための追加リース。元の所有者の解放と排他して呼ぶこと。
     /// </summary>
+    public bool TryRetainLease(int slotIndex)
+    {
+        lock (_lock)
+        {
+            var slot = _slots[slotIndex];
+            if (_closed || slot.State != SlotState.Leased) return false;
+            slot.LeaseCount++;
+            return true;
+        }
+    }
+
+    /// <summary>最後の読み手が返した時点でFreeへ戻す。遅延解放の予約も最後の返却時に処理する。</summary>
     public void ReturnLease(int slotIndex)
     {
         Exception? releaseError;
@@ -303,6 +317,7 @@ public sealed class SlotSequencer
         {
             var slot = _slots[slotIndex];
             if (slot.State != SlotState.Leased) return;
+            if (--slot.LeaseCount > 0) return;
 
             if (!TryReleaseDeferredLocked(slot, slotIndex, out releaseError))
             {

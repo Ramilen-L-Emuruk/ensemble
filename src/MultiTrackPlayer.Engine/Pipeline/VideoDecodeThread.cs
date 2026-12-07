@@ -53,6 +53,11 @@ public sealed unsafe class VideoDecodeThread
     public SeekEpoch HandledEpoch => new(Volatile.Read(ref _handledEpochValue));
     private int _handledEpochValue;
 
+    private AVFrame* _pendingFrame;
+    private readonly Func<double?>? _getPlaybackClock;
+    private readonly Action? _onLateFrameDropped;
+    private long _lastCatchUpLogTicks;
+    private int _lateFramesDropped;
     private bool _prerollActive;
     private double _prerollTarget;
     // このプリロールが属するシーク世代（Flush 番兵の世代）。プリロール完了判定の瞬間に
@@ -95,7 +100,8 @@ public sealed unsafe class VideoDecodeThread
     private int _prerollDiscardedFrames;
 
     public VideoDecodeThread(VideoDecoder decoder, VideoPacketQueue queue, IVideoFrameSink sink,
-        Func<double> getPtsSyncOffset, double frameDurationSeconds, Action<SeekEpoch>? onFirstFrameAfterFlush = null)
+        Func<double> getPtsSyncOffset, double frameDurationSeconds, Action<SeekEpoch>? onFirstFrameAfterFlush = null,
+        Func<double?>? getPlaybackClock = null, Action? onLateFrameDropped = null)
     {
         _decoder = decoder;
         _queue = queue;
@@ -103,6 +109,8 @@ public sealed unsafe class VideoDecodeThread
         _getPtsSyncOffset = getPtsSyncOffset;
         _frameDurationSeconds = frameDurationSeconds;
         _onFirstFrameAfterFlush = onFirstFrameAfterFlush;
+        _getPlaybackClock = getPlaybackClock;
+        _onLateFrameDropped = onLateFrameDropped;
     }
 
     /// <summary>
@@ -119,10 +127,15 @@ public sealed unsafe class VideoDecodeThread
     public void Run()
     {
         AVFrame* frame = av_frame_alloc();
+        _pendingFrame = av_frame_alloc();
         try
         {
+            if (frame == null || _pendingFrame == null) throw new OutOfMemoryException("映像フレームを確保できない");
             while (!_stopRequested)
             {
+                // 次のパケット供給を待つために絵を保留しない。1枚動画や疎なVFRでも直ちに出せる。
+                // キューに既に次がある間だけ先読みし、空なら省かず表示する。
+                if (_queue.Count == 0) EmitPendingFrame(null);
                 long getStart = Stopwatch.GetTimestamp();
                 if (!_queue.Get(out var item)) break; // Close 済み
                 if (_prerollActive) _prerollQueueWaitTicks += Stopwatch.GetTimestamp() - getStart;
@@ -161,6 +174,9 @@ public sealed unsafe class VideoDecodeThread
         finally
         {
             av_frame_free(&frame);
+            AVFrame* pending = _pendingFrame;
+            _pendingFrame = null;
+            av_frame_free(&pending);
         }
     }
 
@@ -193,6 +209,7 @@ public sealed unsafe class VideoDecodeThread
         // キューの世代と突き合わせて「このスレッドがシークに追いついたか」を外から判断できるようにする
         Volatile.Write(ref _handledEpochValue, epoch.Value);
         _epoch = epoch;
+        av_frame_unref(_pendingFrame);
         _decoder.FlushBuffers();
         // リングの Flush はここでは呼ばない。demux スレッドがシークを実行した時点で 1 回だけ
         // 呼んでおり（リング満杯でこのスレッドがブロックしていても解けるように）、
@@ -306,6 +323,7 @@ public sealed unsafe class VideoDecodeThread
             Diagnostics.DiagnosticLog.WriteFatal("video",
                 "EOF ドレイン中の受信が本物のエラーを返した（終端付近の映像が欠ける）");
         }
+        EmitPendingFrame(null);
         ReleasePendingPreroll("EOF 到達");
         _sink.MarkEof();
     }
@@ -471,13 +489,22 @@ public sealed unsafe class VideoDecodeThread
             if (outcome != Decoding.ReceiveOutcome.Frame) break;
 
             drainedAny = true;
-            EmitFrame(frame);
-            av_frame_unref(frame);
+            // 次の実フレームを見てから省く。VFRの長い静止区間や最後の絵は捨てない。
+            double offset = _getPtsSyncOffset();
+            EmitPendingFrame(double.IsNaN(offset) ? null : _decoder.GetPtsSeconds(frame) - offset);
+            av_frame_move_ref(_pendingFrame, frame);
         }
         return drainedAny;
     }
 
-    private void EmitFrame(AVFrame* frame)
+    private void EmitPendingFrame(double? nextPts)
+    {
+        if (_pendingFrame->buf[0] == IntPtr.Zero) return;
+        try { EmitFrame(_pendingFrame, nextPts); }
+        finally { av_frame_unref(_pendingFrame); }
+    }
+
+    private void EmitFrame(AVFrame* frame, double? nextPts)
     {
         if (_abandonUntilFlush) return; // シーク発生後の残骸フレーム（FlushMarker 到達まで捨てる）
 
@@ -512,6 +539,22 @@ public sealed unsafe class VideoDecodeThread
             // シーク後、映像プリロールがここで完了する。MediaEngine 側はこれを合図に
             // ミキサーの音声出力保留（HoldOutput）を解除する（早送りバグの根治）
             _onFirstFrameAfterFlush?.Invoke(_prerollEpoch);
+        }
+
+        if (!_prerollActive && _queue.Epoch == _epoch && _getPlaybackClock?.Invoke() is double clock
+            && VideoCatchUpPolicy.ShouldDrop(normalizedPts, clock, _frameDurationSeconds, nextPts))
+        {
+            _onLateFrameDropped?.Invoke();
+            _lateFramesDropped++;
+            long now = Environment.TickCount64;
+            if (Diagnostics.DiagnosticLog.Enabled && now - _lastCatchUpLogTicks >= 1000)
+            {
+                Diagnostics.DiagnosticLog.Write("videoCatchUp",
+                    $"音声へ追いつくため変換前に破棄 frames={_lateFramesDropped} pts={normalizedPts:F3} clock={clock:F3} epoch={_epoch}");
+                _lateFramesDropped = 0;
+                _lastCatchUpLogTicks = now;
+            }
+            return;
         }
 
         // 停止要求後は新規スロットの GPU テクスチャ生成（CreateSlotTexture）に入らない。

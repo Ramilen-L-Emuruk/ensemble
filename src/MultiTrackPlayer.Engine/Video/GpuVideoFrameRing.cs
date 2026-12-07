@@ -31,6 +31,9 @@ public sealed class GpuVideoFrameRing : IVideoFrameRing
     {
         public ID3D11Texture2D? Texture;
         public IntPtr SharedHandle;
+        public long Version;
+        public ulong WriteValue;
+        public ulong ReadValue;
         public ID3D11VideoProcessorOutputView? OutputView;
         public int Width, Height;
     }
@@ -38,6 +41,10 @@ public sealed class GpuVideoFrameRing : IVideoFrameRing
     private readonly SlotSequencer _seq;
     private readonly Payload[] _payloads;
     private readonly GpuDeviceContext _gpu;
+    private GpuSharedFence? _writeFence;
+    private ID3D11Fence? _readFence;
+    private ID3D11DeviceContext4? _fenceContext;
+    private long _textureVersion;
 
     // Converter から借用する enumerator（所有しない）。OutputView 生成に使う。
     private ID3D11VideoProcessorEnumerator? _enumerator;
@@ -79,6 +86,11 @@ public sealed class GpuVideoFrameRing : IVideoFrameRing
         return _seq.BeginWrite(epoch, idx =>
         {
             var p = _payloads[idx];
+            if (p.ReadValue != 0)
+            {
+                _fenceContext!.Wait(_readFence!, p.ReadValue);
+                p.ReadValue = 0;
+            }
             if (p.Texture == null || p.Width != width || p.Height != height)
             {
                 // 先に新しいテクスチャを作り、成功してから旧リソースを解放する
@@ -88,6 +100,7 @@ public sealed class GpuVideoFrameRing : IVideoFrameRing
                 DisposePayloadResources(p);
                 p.Texture = texture;
                 p.SharedHandle = sharedHandle;
+                p.Version = ++_textureVersion;
                 p.Width = width;
                 p.Height = height;
             }
@@ -119,10 +132,29 @@ public sealed class GpuVideoFrameRing : IVideoFrameRing
         return p.OutputView;
     }
 
-    /// <summary>スロットの共有 BGRA テクスチャを返す（vout の swapchain 提示でバックバッファへコピーする用。未確保なら null）。</summary>
-    internal ID3D11Texture2D? GetSlotTexture(int slotIndex) => _payloads[slotIndex].Texture;
+    /// <summary>リース中スロットの共有ハンドルと生成番号。ハンドル再利用でも古いキャッシュを使わない。</summary>
+    internal (IntPtr Handle, long Version) GetSharedTexture(int slotIndex)
+        => (_payloads[slotIndex].SharedHandle, _payloads[slotIndex].Version);
 
-    public void CommitWrite(int slotIndex, double ptsSeconds) => _seq.CommitWrite(slotIndex, ptsSeconds);
+    public void CommitWrite(int slotIndex, double ptsSeconds)
+    {
+        // 別デバイスで読む場合は、変換より後のSignalをGPU側で待つ。
+        if (_writeFence != null) _payloads[slotIndex].WriteValue = _writeFence.Signal();
+        _seq.CommitWrite(slotIndex, ptsSeconds);
+    }
+
+    internal ID3D11Fence ConnectPresentationDevice(ID3D11Device device, GpuSharedFence readFence)
+    {
+        _writeFence ??= new GpuSharedFence(_gpu.Device, _gpu.ImmediateContext);
+        _fenceContext ??= _gpu.ImmediateContext.QueryInterface<ID3D11DeviceContext4>();
+        _readFence = readFence.OpenOn(_gpu.Device);
+        return _writeFence.OpenOn(device);
+    }
+
+    internal ulong GetWriteValue(int slotIndex) => _payloads[slotIndex].WriteValue;
+    internal void SetReadValue(int slotIndex, ulong value) => _payloads[slotIndex].ReadValue = value;
+
+    internal bool TryRetainLease(int slotIndex) => _seq.TryRetainLease(slotIndex);
 
     public void AbortWrite(int slotIndex) => _seq.AbortWrite(slotIndex);
 
@@ -190,6 +222,13 @@ public sealed class GpuVideoFrameRing : IVideoFrameRing
         Close();
         // enumerator は Converter 所有のため破棄しない。テクスチャ／OutputView のみ解放する。
         _seq.DisposeSlots();
+        // デコードスレッドのJoin成功後に破棄。失敗時はリング全体を検疫する。
+        _writeFence?.Dispose();
+        _readFence?.Dispose();
+        _fenceContext?.Dispose();
+        _writeFence = null;
+        _readFence = null;
+        _fenceContext = null;
     }
 
     /// <summary>

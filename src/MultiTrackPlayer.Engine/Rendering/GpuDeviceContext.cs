@@ -5,7 +5,7 @@ using Vortice.Direct3D11;
 namespace MultiTrackPlayer.Engine.Rendering;
 
 /// <summary>
-/// GPU ゼロコピー描画で、描画・色変換・FFmpeg デコードが共有する単一の <see cref="ID3D11Device"/> を
+/// GPU ゼロコピー描画で、色変換・FFmpeg デコードが共有する <see cref="ID3D11Device"/> を
 /// 自前で生成して保持する。生ポインタ（<see cref="NativeDevicePointer"/>）を FFmpeg のデコードに注入し、
 /// <see cref="VideoDevice"/> / <see cref="VideoContext"/> は <c>GpuFrameConverter</c> の
 /// <c>ID3D11VideoProcessor</c> による YCbCr→BGRA 色変換に使う。
@@ -34,7 +34,7 @@ public sealed class GpuDeviceContext : IDisposable
     private ID3D11VideoContext? _videoContext;
     private ID3D11Multithread? _multithread;
 
-    /// <summary>描画・デコードで共有する D3D11 デバイス。</summary>
+    /// <summary>色変換・デコードで共有するD3D11デバイス。DXGI提示は別デバイスで行う。</summary>
     public ID3D11Device Device => _device;
 
     /// <summary>即時（immediate）デバイスコンテキスト。</summary>

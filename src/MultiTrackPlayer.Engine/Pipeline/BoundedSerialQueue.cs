@@ -53,6 +53,9 @@ public sealed class BoundedSerialQueue<T>
     // AbortPutWaiters のたびに増える別軸のカウンタ（シーク世代とは無関係）。
     // 満杯待ち中の Put はこれが変わったら false で戻る
     private int _abortGeneration;
+    // 通知より後に Put に入る場合も旧世代を拒むための単調な下限。
+    // 現在のキュー世代との照合ではなく、要求済みシークより古い投入の失効判定。
+    private SeekEpoch _minimumPutEpoch = SeekEpoch.Initial;
 
     public BoundedSerialQueue(int maxCount, int maxWeight = int.MaxValue, Func<T, int>? weigh = null, Action<T>? disposer = null)
     {
@@ -81,7 +84,7 @@ public sealed class BoundedSerialQueue<T>
     }
 
     /// <summary>
-    /// 満杯の間はブロックする。Close() または AbortPutWaiters() で中断されたら false を返して即座に戻る
+    /// 満杯の間はブロックする。Close()、AbortPutWaiters() または要求済みシークより古い世代なら false で戻る
     /// （どちらで戻ったかは IsClosed で判別できる）。
     /// </summary>
     public bool Put(T value, SeekEpoch epoch)
@@ -89,9 +92,9 @@ public sealed class BoundedSerialQueue<T>
         lock (_lock)
         {
             int abortGen = _abortGeneration;
-            while (!_closed && IsFullLocked() && abortGen == _abortGeneration)
+            while (!_closed && epoch >= _minimumPutEpoch && IsFullLocked() && abortGen == _abortGeneration)
                 Monitor.Wait(_lock);
-            if (_closed || abortGen != _abortGeneration) return false;
+            if (_closed || epoch < _minimumPutEpoch || abortGen != _abortGeneration) return false;
             EnqueueLocked(QueueItem<T>.Data(value, epoch));
             return true;
         }
@@ -101,11 +104,21 @@ public sealed class BoundedSerialQueue<T>
     /// 満杯待ちでブロック中の Put を false で中断させる（キュー自体は開いたまま）。
     /// プロデューサ（demux スレッド）が Put でブロックしているとシーク要求のチェックに戻れないため、
     /// シーク要求側がこれを呼んでプロデューサをループ先頭へ帰還させる。
+    /// requestedEpoch を渡した場合、その世代より古い Put は通知後に始まっても拒む。
+    /// 要求を確認してから Put に入るまでの間に通知された場合も待ち込ませない。
+    /// 下限は単調に進め、連打で通知順が逆転しても新しい要求を失効させない。
     /// </summary>
-    public void AbortPutWaiters()
+    public void AbortPutWaiters(SeekEpoch? requestedEpoch = null)
     {
         lock (_lock)
         {
+            if (requestedEpoch is SeekEpoch requested)
+            {
+                if (requested <= _minimumPutEpoch) return;
+                _minimumPutEpoch = requested;
+                // demux が通知より先に Flush まで終えていた場合、現在の投入を中断しない。
+                if (requested <= _epoch) return;
+            }
             _abortGeneration++;
             Monitor.PulseAll(_lock);
         }

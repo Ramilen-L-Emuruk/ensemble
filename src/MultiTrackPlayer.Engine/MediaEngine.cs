@@ -133,6 +133,7 @@ public unsafe class MediaEngine : IMediaEngine
     private long _lastVoutPull;
 
     // Paused 中に表示するフレーム（Step/Seek で更新）。Playing 中は使わず TryLeaseDue を直接使う
+    private readonly object _heldFrameLock = new();
     private VideoFrameLease? _heldLease;
     private bool _heldFrameConsumed = true;
 
@@ -1332,7 +1333,7 @@ public unsafe class MediaEngine : IMediaEngine
             bool got = _videoRing.TryLeaseDue(position.TotalSeconds, _videoFrameDuration, out var lease, out int dropped);
             // vout 側と同じく、ドロップの記録（同期のファイル書き込み）より前に置いてリセットとの入れ違いの窓を狭める
             if (got && lease != null) _videoLagMonitor.NotePresented(lease.Pts.TotalSeconds);
-            _droppedFrames += dropped;
+            Interlocked.Add(ref _droppedFrames, dropped);
             if (dropped > 0)
             {
                 DiagnosticLog.Write("videoDrop",
@@ -1365,10 +1366,12 @@ public unsafe class MediaEngine : IMediaEngine
 
     private void ReleaseHeldFrame()
     {
-        if (_heldLease is { } held)
-            _videoRing?.ReturnLease(held.SlotIndex);
-        _heldLease = null;
-        _heldFrameConsumed = true;
+        lock (_heldFrameLock)
+        {
+            if (_heldLease is { } held) _videoRing?.ReturnLease(held.SlotIndex);
+            _heldLease = null;
+            _heldFrameConsumed = true;
+        }
     }
 
     /// <param name="epoch">
@@ -1411,11 +1414,14 @@ public unsafe class MediaEngine : IMediaEngine
         }
 
         // 先に新しいリースを見えるようにしてから旧リースを返す（順序が逆だと 1 フレーム暗転する）
-        var previous = _heldLease;
-        _heldLease = lease;
-        _heldFrameConsumed = false;
-        if (previous != null) ring.ReturnLease(previous.SlotIndex);
-        PositionChanged?.Invoke(this, _heldLease.Pts);
+        lock (_heldFrameLock)
+        {
+            var previous = _heldLease;
+            _heldLease = lease;
+            _heldFrameConsumed = false;
+            if (previous != null) ring.ReturnLease(previous.SlotIndex);
+        }
+        PositionChanged?.Invoke(this, lease.Pts);
     }
 
     public void SetTrackVolume(int trackNumber, float volume)
@@ -1601,7 +1607,11 @@ public unsafe class MediaEngine : IMediaEngine
             _videoDecodeThread = new VideoDecodeThread(
                 _videoDecoder, _videoQueue, videoSink,
                 () => _demuxThread!.PtsSyncOffset, _videoFrameDuration,
-                onFirstFrameAfterFlush: epoch => OnVideoPrerollReady(pipelineGeneration, epoch));
+                onFirstFrameAfterFlush: epoch => OnVideoPrerollReady(pipelineGeneration, epoch),
+                getPlaybackClock: () => _state == CorePlaybackState.Playing
+                    && !_prerollGate.IsWaitingForPreroll && !_clock.IsSeekPending
+                    && pipelineGeneration == _pipelineGeneration ? GetMasterClockSeconds() : null,
+                onLateFrameDropped: () => Interlocked.Increment(ref _droppedFrames));
 
         _audioDecodeThread = new AudioDecodeThread(
             _audioDecoders, _audioStates, _audioQueue, () => _demuxThread!.PtsSyncOffset,
@@ -1624,6 +1634,8 @@ public unsafe class MediaEngine : IMediaEngine
             };
         }
 
+        // GPUフェンスの接続はデコード開始前に完了させる。先にReadyになったフレームを無同期で読まない。
+        StartVideoOutputIfPossible();
         _demuxThreadHandle = StartBackgroundThread(_demuxThread.Run);
         if (_videoDecodeThread != null)
             _videoDecodeThreadHandle = StartBackgroundThread(_videoDecodeThread.Run);
@@ -1636,7 +1648,6 @@ public unsafe class MediaEngine : IMediaEngine
             _statusTimer = new Timer(_ => StatusTick(gate), null, StatusTickIntervalMs, StatusTickIntervalMs);
         }
 
-        StartVideoOutputIfPossible();
     }
 
     /// <summary>
@@ -1698,14 +1709,14 @@ public unsafe class MediaEngine : IMediaEngine
     /// <summary>GPU デコード経路かつ HWND 接続済みなら、映像サイズでスワップチェーンを張り vout スレッドを起動する。</summary>
     private void StartVideoOutputIfPossible()
     {
-        if (_videoRing is not GpuVideoFrameRing) return; // GPU 経路のみ（CPU 経路は従来の UI プル）
+        if (_videoRing is not GpuVideoFrameRing gpuRing) return; // GPU 経路のみ（CPU 経路は従来の UI プル）
         if (_videoOutputHwnd == IntPtr.Zero || _gpuDevice == null) return;
         if (_currentMedia == null || _currentMedia.Width <= 0 || _currentMedia.Height <= 0) return;
 
         try
         {
             _swapPresenter = new SwapChainVideoPresenter(
-                _gpuDevice, _videoOutputHwnd, _currentMedia.Width, _currentMedia.Height);
+                _gpuDevice, gpuRing, _videoOutputHwnd, _currentMedia.Width, _currentMedia.Height);
         }
         catch (Exception ex)
         {
@@ -1755,7 +1766,9 @@ public unsafe class MediaEngine : IMediaEngine
             while (_voutRunning && generation == _voutGeneration)
             {
                 long iterStart = Stopwatch.GetTimestamp();
-                if (!presenter.TryWaitForVBlank())
+                var waitOutcome = presenter.WaitForFrame();
+                if (waitOutcome == FrameWaitOutcome.TimedOut) continue;
+                if (waitOutcome == FrameWaitOutcome.Failed)
                 {
                     stopReason = VideoOutputFellBackMessage;
                     break;
@@ -1778,11 +1791,7 @@ public unsafe class MediaEngine : IMediaEngine
                 {
                     if (prevState != CorePlaybackState.Playing)
                     {
-                        // Paused/Stopped → Playing 遷移直後。Pause 中に vout 自身が保持し続けていたスロットは
-                        // ここで返却し、currentSlot は一旦無効化する。Play() 側の ReleaseHeldFrame が
-                        // _heldLease のスロットを既に Free 化している場合があり、それをリセットせず
-                        // currentSlot に残したまま下の due 判定に進むと、Free 化されデコードスレッドに
-                        // 上書きされ得るスロットをそのまま誤って Render してしまう恐れがあるため。
+                        // Paused/Stopped → Playingの遷移では、voutが持つ独立のリースを返して再選択する。
                         if (ownedByVout && currentSlot >= 0) ring.ReturnLease(currentSlot);
                         currentSlot = -1;
                         ownedByVout = false;
@@ -1798,7 +1807,7 @@ public unsafe class MediaEngine : IMediaEngine
                         // シークのリセットが割り込む窓を狭める（塞ぎはしない。割り込まれるとシーク前の表示時刻が
                         // 残るが、次のフレームで上書きされる 1 周だけの偽のずれは VideoLagMonitor が開始の持続条件で落とす）
                         _videoLagMonitor.NotePresented(lease.Pts.TotalSeconds);
-                        _droppedFrames += dropped;
+                        Interlocked.Add(ref _droppedFrames, dropped);
                         if (dropped > 0)
                             DiagnosticLog.Write("videoDrop",
                                 $"dropped={dropped} gapMs={gapMs:F1} frameDurationMs={_videoFrameDuration * 1000.0:F1} clock={clock:F3} ring={ring.DescribeSlots()}");
@@ -1819,14 +1828,18 @@ public unsafe class MediaEngine : IMediaEngine
                     // リースしていたスロットを返却せずそのまま保持・提示し続ける。ここで即返却して
                     // currentSlot を -1 にすると、次に Render すべきフレームが無いまま Present だけが
                     // 続き、FlipDiscard の2枚バックバッファが交互に出て映像が震えて見える不具合があった。
-                    if (_heldLease is { Kind: FrameKind.Gpu } held)
+                    lock (_heldFrameLock)
                     {
-                        if (ownedByVout && currentSlot >= 0 && currentSlot != held.SlotIndex)
-                            ring.ReturnLease(currentSlot);
-                        currentSlot = held.SlotIndex;
-                        ownedByVout = false;
+                        // UIの保持を外す前にvout専用の追加リースを取る。GPU読み取り中の上書きを防ぐ。
+                        if (_heldLease is { Kind: FrameKind.Gpu } held && currentSlot != held.SlotIndex
+                            && ring.TryRetainLease(held.SlotIndex))
+                        {
+                            if (ownedByVout && currentSlot >= 0) ring.ReturnLease(currentSlot);
+                            currentSlot = held.SlotIndex;
+                            ownedByVout = true;
+                        }
                     }
-                    else if (!ownedByVout)
+                    if (!ownedByVout)
                     {
                         currentSlot = -1;
                     }
@@ -1870,7 +1883,6 @@ public unsafe class MediaEngine : IMediaEngine
             if (generation != _voutGeneration)
                 DiagnosticLog.Write("d3dPresenter",
                     $"vout スレッド generation={generation} が新世代({_voutGeneration})へ道を譲って終了");
-            if (ownedByVout && currentSlot >= 0) ring.ReturnLease(currentSlot);
         }
         catch (Exception ex)
         {
@@ -1884,6 +1896,13 @@ public unsafe class MediaEngine : IMediaEngine
         }
         finally
         {
+            // 正常終了だけでなくRender/Present例外でも、追加取得したリースを最後に返す。
+            // GPU読み取りの順序を保証できない故障時だけ、そのスロットを再利用せず検疫する。
+            if (ownedByVout && currentSlot >= 0)
+            {
+                if (presenter.TryFinishRead(ring, currentSlot)) ring.ReturnLease(currentSlot);
+                else DiagnosticLog.WriteFatal("d3dPresenter", $"GPU読み取りの完了順序を保証できないためスロットを検疫 slot={currentSlot}");
+            }
             // swapchain の破棄は所有する vout スレッド自身が行う。メイン側(StopVideoOutput)は Join するだけで
             // Dispose しないため、Present の vsync 待ちで Join がタイムアウトしても「破棄済み swapchain を
             // ゾンビ vout が触る」レースが原理的に発生しない。
@@ -1893,7 +1912,7 @@ public unsafe class MediaEngine : IMediaEngine
         if (stopReason == null) return; // 停止要求・世代交代による正常終了
 
         // 記録は世代を問わず残す。世代が交代していても異常が起きた事実は変わらないので取りこぼさない。
-        // 個別の原因は既に TryPresent / TryWaitForVBlank / catch のいずれかが WriteFatal で残しているため、
+        // 個別の原因は既に TryPresent / WaitForFrame / catch のいずれかが WriteFatal で残しているため、
         // ここは経緯を補う Write にとどめる（WriteFatal を重ねると vout スレッドを余計に数百ms 止める）
         DiagnosticLog.Write("d3dPresenter",
             $"映像提示を停止 generation={generation} 現在世代={_voutGeneration} 理由={stopReason}");
