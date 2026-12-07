@@ -1428,7 +1428,7 @@ public unsafe class MediaEngine : IMediaEngine
     {
         int idx = trackNumber - 1;
         if (idx >= 0 && idx < _audioStates.Count)
-            _audioStates[idx].Volume = Math.Clamp(volume, 0f, 2f);
+            _audioStates[idx].Volume = AudioVolume.ClampGain(volume);
     }
 
     public void SetTrackMute(int trackNumber, bool muted)
@@ -1442,8 +1442,8 @@ public unsafe class MediaEngine : IMediaEngine
     public void SetMasterVolume(float volume)
     {
         // ファイル切替でミキサーを作り直しても復元できるよう、要求値を保持しておく
-        _masterVolume = volume;
-        _mixer?.SetMasterVolume(volume);
+        _masterVolume = AudioVolume.ClampGain(volume);
+        _mixer?.SetMasterVolume(_masterVolume);
     }
 
     /// <summary>

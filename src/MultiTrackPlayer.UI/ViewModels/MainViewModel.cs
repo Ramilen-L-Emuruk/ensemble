@@ -32,7 +32,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private MediaInfo? _currentMedia;
     [ObservableProperty] private ThumbnailSheet? _thumbnailSheet;
     [ObservableProperty] private double _playbackSpeed = 1.0;
-    [ObservableProperty] private double _masterVolume = 80.0;
+    [ObservableProperty] private double _masterVolume = AudioVolume.DefaultPercent;
     [ObservableProperty] private string _title = "MultiTrackPlayer";
     [ObservableProperty] private bool _isFullscreen;
     [ObservableProperty] private string _statusText = string.Empty;
@@ -338,6 +338,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void ToggleMute() => IsMasterMuted = !IsMasterMuted;
 
+    [RelayCommand]
+    private void ResetMasterVolume() => MasterVolume = AudioVolume.UnityPercent;
+
     /// <summary>
     /// 描画側から報告された映像の不具合を OSD へ出す。<c>Engine.PlaybackFailed</c> の購読と同じく、
     /// ウィンドウを閉じた後に積み残された継続で破棄済みの OSD タイマーを再始動させないよう守る。
@@ -527,6 +530,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _sessionGeneration++;
         Engine.Open(path);
         var info = Engine.CurrentMedia!;
+        // 音量変更のフックはミュートを解除するため、ファイル切替では表示値だけを更新する。
+        // 値が既に既定音量でも、Openで作り直されたミキサーへ必ず反映してから再生を始める。
+#pragma warning disable MVVMTK0034 // 生成プロパティのミュート解除フックを意図的に通さない。
+        SetProperty(ref _masterVolume, AudioVolume.DefaultPercent, nameof(MasterVolume));
+#pragma warning restore MVVMTK0034
+        Engine.SetMasterVolume(IsMasterMuted ? 0f : (float)(MasterVolume / AudioVolume.UnityPercent));
         CurrentMedia = info;
         Duration = info.Duration;
         Title = System.IO.Path.GetFileName(path) + " - MultiTrackPlayer";

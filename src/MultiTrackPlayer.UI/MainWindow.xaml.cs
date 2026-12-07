@@ -406,7 +406,7 @@ public partial class MainWindow : Window
                 _vm.ShowOsd($"{track.Name} {(track.IsSolo ? "ソロ" : "ソロ解除")}");
                 return true;
             case Key.Up:
-                track.Volume = Math.Min(200, track.Volume + 5);
+                track.Volume = Math.Min(AudioVolume.MaximumPercent, track.Volume + 5);
                 _vm.ShowOsd($"{track.Name} 音量 {track.Volume:0}%");
                 return true;
             case Key.Down:
@@ -471,7 +471,7 @@ public partial class MainWindow : Window
             case "Skip-60":       _vm.Skip(-60); break;
             case "JumpToStart":   if (_vm.SeekTo(TimeSpan.Zero)) _vm.ShowOsd("先頭へ"); break;
             case "JumpToEnd":     if (_vm.SeekTo(_vm.Duration)) _vm.ShowOsd("末尾へ"); break;
-            case "VolumeUp":      _vm.MasterVolume = Math.Min(100, _vm.MasterVolume + 5); break;
+            case "VolumeUp":      _vm.MasterVolume = Math.Min(AudioVolume.MaximumPercent, _vm.MasterVolume + 5); break;
             case "VolumeDown":    _vm.MasterVolume = Math.Max(0, _vm.MasterVolume - 5); break;
             case "Mute":          _vm.ToggleMuteCommand.Execute(null); break;
             case "SpeedUp":       _vm.ChangeSpeed(0.25); break;

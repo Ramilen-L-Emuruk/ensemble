@@ -1,5 +1,6 @@
 using System.Linq;
 using System.Runtime.InteropServices;
+using MultiTrackPlayer.Core.Models;
 using NAudio.Wave;
 
 namespace MultiTrackPlayer.Engine.Audio;
@@ -106,7 +107,7 @@ public class MultiTrackMixer : IWaveProvider
 
     public void AddTrack(AudioTrackState track) => _tracks.Add(track);
     public void RemoveAllTracks() => _tracks.Clear();
-    public void SetMasterVolume(float v) => _masterVolume = Math.Clamp(v, 0f, 1f);
+    public void SetMasterVolume(float v) => _masterVolume = AudioVolume.ClampGain(v);
 
     public int Read(byte[] buffer, int offset, int count)
     {
