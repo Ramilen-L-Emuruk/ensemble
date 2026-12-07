@@ -5,15 +5,21 @@
 ## 主な機能
 
 - **マルチトラック音声再生**: 複数の音声トラックを同時にデコード・再生し、トラックごとに音量を個別制御（ミキサーウィンドウ）
+- **小さい音声の増幅**: マスター・トラック個別の音量をそれぞれ最大1000%に調整可能。動画を開くたびに100%へ戻る。マスターミュート中の切替ではミュートを維持する
+  音量スライダーは中央が100%、右端が1000%。0〜100%には左半分を割り当て、通常音量を調整しやすくしている。
 - **ハードウェアデコード**: FFmpeg（D3D11VA）によるハードウェアアクセラレーテッドな映像デコード。AV1 など既定デコーダがソフトウェアのコーデックは、D3D11VA 対応の内蔵デコーダを自動選択してハードウェア経路に載せる
 - **GPU ゼロコピー描画**: ハードウェアデコード出力の D3D11 テクスチャを CPU 転送せず、専用スレッドが映像子ウィンドウのスワップチェーンへ vsync で直接提示する（フレーム間引きを抑制）。ソフトウェアデコード時は D3DImage / WriteableBitmap 経路へ自動フォールバックする
 - **audio-master クロック同期**: 音声出力位置を基準に映像フレームを同期する再生クロック
 - **シークバーサムネイルプレビュー**: シークバーホバー時に該当位置のサムネイルを表示
+  キャッシュも動画の内容キーで共有し、識別完了後は改名・移動・コピー後に再利用する。
 - **チャプター機能**: チャプターの作成・編集・永続化
+  内容識別の完了後は、同じ動画を改名・移動・コピーしてもユーザーチャプターを引き継ぐ。
+  既存分は元の場所で開くと自動移行し、移動済みの分はチャプターウィンドウの「保存済みチャプターを取り込む」から追加できる。
 - **プレイリスト**: 複数ファイルの連続再生
 - **コマ送り・先頭/末尾ジャンプ**: 一時停止中の 1 フレーム単位の前送り・後送り、Home/End での先頭・末尾シーク
 - **キーバインドのカスタマイズ**: ショートカットキーの設定・確認
 - **デバッグウィンドウ**: 再生パイプラインの内部状態確認用
+- **タイトルと操作メッセージの分離**: 左上の上段にタイトル、下段に操作結果を表示。フルスクリーンではシークバーと同時にタイトルを再表示する
 
 ## 動作環境
 
@@ -35,28 +41,42 @@
 ```
 src/
 ├── MultiTrackPlayer.Core/    モデル・インターフェース（依存なし。ViewModel・エンジンから切り出した純ロジックを含む）
+│   ├── Models/AudioVolume.cs マスター・トラック音量の上限・既定値・増幅率の検証
+│   ├── Models/ChapterContentStore.cs 内容キーの保存・競合検出・取り込み候補
+│   ├── Models/ChapterPersistenceSession.cs 識別中の編集と保存先切替
+│   ├── Models/ChapterLegacyDiscovery.cs ログから旧パス保存キーを照合
+│   └── Models/LegacyChapterWriter.cs 旧形式のリビジョン照合とセッション別退避
 ├── MultiTrackPlayer.Engine/  FFmpeg デコード・NAudio ミキサー・GPU 描画（unsafe コード有）
 │   ├── Decoding/             映像/音声デコーダ（VideoDecoder は D3D11VA 対応デコーダを優先選択）
 │   ├── Pipeline/             ffplay 型スレッド分離パイプライン（Demux/Decode スレッド + 有界キュー）と
 │   │                         映像書き込み戦略（GpuFrameSink / CpuFrameSink）
-│   ├── Rendering/            GPU ゼロコピー描画の中核（共有 D3D11 デバイス・VideoProcessor 色変換・
-│   │                         スワップチェーンの vsync 提示）
-│   ├── Video/                映像フレームリング（GPU/CPU）とスロット状態機械（SlotSequencer）・due フレーム選択
+│   ├── Rendering/            GPU描画（デコード/色変換用と表示用のD3D11デバイス分離・GpuSharedFence同期・
+│   │                         スワップチェーンのvsync提示・FrameWaitPolicyのタイムアウト判定）
+│   ├── Video/                映像フレームリング（GPU/CPU）・SlotSequencer・due選択・VideoCatchUpPolicyの遅延回復判定
 │   ├── Sync/                 audio-master 再生クロック・シーク後のプリロール待ち合わせ
 │   ├── Audio/                マルチトラックミキサー・トラック状態
 │   ├── Thumbnails/           シークバー用サムネイル生成・キャッシュ
 │   ├── Utilities/            ハードウェアデバイス生成等のユーティリティ
+│   │                         ChapterFileIdentity.cs（SHA-256とファイルIDキャッシュ）、ChapterIdentityJob.cs（非同期識別）
 │   └── Diagnostics/          診断ログ・滞留検出（音声・映像の停止を経過時間で検出）・映像のずれの検出（再生クロックとのずれが続くと記録）
 └── MultiTrackPlayer.UI/       WPF アプリ・MVVM ViewModel・XAML ビュー
     ├── Controls/              シークバー等のカスタムコントロール
     ├── Rendering/             D3DImage ブリッジ・映像子ウィンドウ（HwndHost）
     ├── ViewModels/            MVVM ViewModel
+    ├── Converters/VolumeSliderConverter.cs 音量とスライダー位置の相互変換
+    ├── Interop/FileOpenActivation.cs 外部ファイル起動時の復元・前面化・入力フォーカス
     ├── Windows/               ミキサー・プレイリスト・チャプター・ショートカット・デバッグ・透過オーバーレイ各ウィンドウ
+    │                         ChapterImportWindow.cs（保存済みチャプターの選択・プレビュー）
     ├── Diagnostics/           UI スレッドの応答遅れの検出（長引くと診断ログへ記録）
     └── Settings/              アプリ設定・キーバインド設定
 
 tests/
-└── MultiTrackPlayer.Tests/    xUnit（FFmpeg・D3D11 に依存しないロジックが対象。デコード・描画パイプライン本体は対象外）
+└── MultiTrackPlayer.Tests/    xUnit（純ロジックとFFmpeg統合テスト。Integrationには別D3D11デバイス間の共有映像同期・読み戻し検証を含む）
+    ├── Audio/MultiTrackMixerVolumeTests.cs 増幅・上限・PCM範囲・音量復帰の検証
+    ├── Audio/VolumeSliderScaleTests.cs 音量スライダーの尺度・相互変換の検証
+    ├── Chapters/ChapterContentPersistenceTests.cs 内容識別・移行・編集競合・旧データ保全の検証
+    ├── Thumbnails/ThumbnailContentCacheTests.cs サムネイル内容キー・旧キャッシュ移行・破損検出
+    └── Integration/ThumbnailIdentityTests.cs 旧画像を別動画へ内容登録しないことの検証
 ```
 
 ## ビルド
@@ -106,7 +126,8 @@ git push origin v1.0.0
 
 | 内容 | パス |
 |------|------|
-| チャプター | `%APPDATA%\MultiTrackPlayer\chapters\{MD5}.json` |
+| チャプター | `%APPDATA%\MultiTrackPlayer\chapters\sha256-{内容ハッシュ}.json`（旧パスMD5のJSONも保持） |
+| サムネイル | `%APPDATA%\MultiTrackPlayer\thumbnails\sha256-{内容ハッシュ}.jpg` と `.json` |
 | キーバインド | `%APPDATA%\MultiTrackPlayer\keybindings.json` |
 
 ## 既知の制約

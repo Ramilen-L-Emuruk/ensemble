@@ -1,0 +1,17 @@
+# 移行済みマーカーは読込スナップショットのリビジョンと対にする
+
+旧保存先から内容識別子への移行を実装した際、別セッションが更新した旧JSONまで
+移行済み扱いにする競合をレビューで検出した。マーカー作成時に旧リビジョンを再取得すると、
+移行した章一覧と異なる編集のリビジョンを記録してしまう。
+
+章一覧と同じバイト列から取得したリビジョンを移行完了まで保持し、マーカー書込み時にCASを行う。
+移行済み判定で空一覧を返す場合も、検証済みマーカーのリビジョンを一緒に返す。
+判定後にリビジョンを読み直すと、空一覧と未読の新編集を組にしてしまう。
+
+内容保存のCASが失敗したときの退避にも競合対策が要る。全セッションが同じ旧保存先や
+単一の.bakを使うと退避同士が上書きされるため、セッション固有の回復JSONに保存し、
+利用者の取り込み操作で回収できるようにした。
+
+ChapterContentPersistenceTests の Migration_DoesNotMarkAnotherSessionsNewRevision、
+ConcurrentLegacyRecovery_UsesSeparateFilesForEachSession、MigratedEmptySnapshot_CannotMarkLaterLegacyEdit
+で、他者の編集を隠さないことと複数の退避を回収できることを検証した。
