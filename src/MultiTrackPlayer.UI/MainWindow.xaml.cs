@@ -9,6 +9,7 @@ using MultiTrackPlayer.Core.Enums;
 using MultiTrackPlayer.Core.Models;
 using MultiTrackPlayer.Engine.Diagnostics;
 using MultiTrackPlayer.UI.Controls;
+using MultiTrackPlayer.UI.Interop;
 using MultiTrackPlayer.UI.Rendering;
 using MultiTrackPlayer.UI.Settings;
 using MultiTrackPlayer.UI.ViewModels;
@@ -124,6 +125,7 @@ public partial class MainWindow : Window
             UpdateOverlayBounds();
 
             var files = App.StartupArgs.Where(System.IO.File.Exists).ToArray();
+            if (files.Length > 0) FileOpenActivation.Activate(this);
             if (files.Length == 1)
             {
                 _vm.OpenSingleFile(files[0]);
@@ -586,6 +588,10 @@ public partial class MainWindow : Window
             return;
         }
 
+        FileOpenActivation.Activate(this);
+        // OLEドラッグ操作の終了後にも入力先を本ウィンドウへ戻す。
+        Dispatcher.BeginInvoke(() => FileOpenActivation.Activate(this), DispatcherPriority.Input);
+
         if (files.Length == 1)
         {
             _vm.OpenFileWithFolderPlaylist(files[0]);
@@ -606,12 +612,11 @@ public partial class MainWindow : Window
         var existing = files.Where(System.IO.File.Exists).ToArray();
         if (existing.Length == 0) return;
 
+        // 遅いファイルオープンより先に、送信側から渡された前面化許可を使う。
+        FileOpenActivation.Activate(this);
+
         _vm.Playlist.AddFiles(existing);
         _vm.OpenFile(existing[0]);
-
-        if (WindowState == WindowState.Minimized)
-            WindowState = WindowState.Normal;
-        Activate();
     }
 
     // ── Sub-windows (lazy) ──
