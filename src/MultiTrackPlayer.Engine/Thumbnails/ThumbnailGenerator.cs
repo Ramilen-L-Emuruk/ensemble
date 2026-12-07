@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using MultiTrackPlayer.Core.Models;
+using MultiTrackPlayer.Engine.Rendering;
 using Sdcb.FFmpeg.Raw;
 using static Sdcb.FFmpeg.Raw.ffmpeg;
 
@@ -50,6 +51,7 @@ public static unsafe class ThumbnailGenerator
         AVCodecContext* decCtx = null;
         AVCodecContext* encCtx = null;
         SwsContext* swsCtx = null;
+        using var hdrConverter = new HdrFrameConverter();
         AVFrame* decFrame = null;
         AVFrame* sheetFrame = null;
         AVFrame* tileFrame = null;
@@ -151,7 +153,7 @@ public static unsafe class ThumbnailGenerator
                             double probeTime = i * probeSpacing;
                             if (TrySeekAndDecodeKeyframeAt(fmtCtx, decCtx, pkt, decFrame, videoStreamIndex, timeBase, probeTime))
                             {
-                                ScaleToTile(decFrame, tileFrame, ref swsCtx);
+                                ScaleToTile(decFrame, tileFrame, ref swsCtx, hdrConverter);
                                 tileCache[slot] = CaptureTile(tileFrame, tileWidth, tileHeight);
                             }
                         }
@@ -212,7 +214,7 @@ public static unsafe class ThumbnailGenerator
                     double ptsSec = pts == long.MinValue ? 0.0 : pts * av_q2d(timeBase);
                     if (ptsSec + 1e-3 < sampleTimes[sampleIndex]) continue;
 
-                    ScaleToTile(decFrame, tileFrame, ref swsCtx);
+                    ScaleToTile(decFrame, tileFrame, ref swsCtx, hdrConverter);
                     while (sampleIndex < sampleTimes.Count && ptsSec + 1e-3 >= sampleTimes[sampleIndex])
                     {
                         BlitTile(tileFrame, sheetFrame, sampleIndex, columns, tileWidth, tileHeight);
@@ -298,11 +300,31 @@ public static unsafe class ThumbnailGenerator
     }
 
     /// <summary>デコード済みフレームを1回だけ縮小し、タイル用バッファに書き込む。</summary>
-    private static void ScaleToTile(AVFrame* srcFrame, AVFrame* tileFrame, ref SwsContext* swsCtx)
+    private static void ScaleToTile(AVFrame* srcFrame, AVFrame* tileFrame, ref SwsContext* swsCtx, HdrFrameConverter hdrConverter)
     {
         int srcW = srcFrame->width;
         int srcH = srcFrame->height;
         if (srcW <= 0 || srcH <= 0) return;
+
+        if (HdrFrameConverter.IsPq(srcFrame))
+        {
+            int width=tileFrame->width, height=tileFrame->height;
+            byte[] bgra=new byte[checked(width*height*4)];
+            fixed(byte* pixels=bgra)
+            {
+                hdrConverter.Convert(srcFrame,pixels,width*4,width,height);
+                SwsContext* tileScale=sws_getContext(width,height,AVPixelFormat.Bgra,width,height,AVPixelFormat.Yuvj420p,2,null,null,null);
+                if(tileScale==null) throw new InvalidOperationException("HDRサムネイルの出力変換を作成できなかった");
+                try
+                {
+                    sws_scale(tileScale,[pixels,null,null,null,null,null,null,null],[width*4,0,0,0,0,0,0,0],0,height,
+                        [(byte*)tileFrame->data[0],(byte*)tileFrame->data[1],(byte*)tileFrame->data[2],null,null,null,null,null],
+                        [tileFrame->linesize[0],tileFrame->linesize[1],tileFrame->linesize[2],0,0,0,0,0]);
+                }
+                finally { sws_freeContext(tileScale); }
+            }
+            return;
+        }
 
         swsCtx = sws_getCachedContext(
             swsCtx, srcW, srcH, (AVPixelFormat)srcFrame->format,

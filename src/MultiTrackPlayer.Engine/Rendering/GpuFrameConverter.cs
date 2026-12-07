@@ -11,7 +11,8 @@ namespace MultiTrackPlayer.Engine.Rendering;
 /// </summary>
 /// <param name="IsBt709">true=BT.709、false=BT.601 の色変換マトリクス。</param>
 /// <param name="IsFullRange">true=フルレンジ(0-255)、false=リミテッドレンジ(16-235) の YCbCr。</param>
-public readonly record struct ColorInfo(bool IsBt709, bool IsFullRange)
+/// <param name="IsPq2020">BT.2020色域・SMPTE ST 2084(PQ)伝達関数のHDR入力。</param>
+public readonly record struct ColorInfo(bool IsBt709, bool IsFullRange, bool IsPq2020 = false)
 {
     /// <summary>判定不能時のデフォルト（BT.709 / Limited）。</summary>
     public static readonly ColorInfo Default = new(IsBt709: true, IsFullRange: false);
@@ -19,7 +20,8 @@ public readonly record struct ColorInfo(bool IsBt709, bool IsFullRange)
 
 /// <summary>
 /// ハードウェアデコード出力（NV12/P010 の D3D11 テクスチャ配列）を <see cref="ID3D11VideoProcessor"/> で
-/// BGRA 共有テクスチャへ GPU 上で色変換（YCbCr→RGB）する変換器。<see cref="GpuDeviceContext"/> の
+/// 共有テクスチャへ GPU 上で色変換（YCbCr→RGB）する変換器。SDRはBGRA、PQは10bit RGBと
+/// トーンマッピング済みBGRAを作る。<see cref="GpuDeviceContext"/> の
 /// <see cref="GpuDeviceContext.VideoDevice"/>/<see cref="GpuDeviceContext.VideoContext"/> を用いる。
 ///
 /// enumerator / processor は入出力サイズ確定時（初回・サイズ変化時）に生成する。入力 InputView は
@@ -50,6 +52,7 @@ public sealed class GpuFrameConverter : IDisposable
 
     // 直近に設定した色空間。変化時のみ再設定してドライバ呼び出しとログを抑える。
     private ColorInfo? _lastColor;
+    private HdrGpuToneMapper? _hdrMapper;
 
     public GpuFrameConverter(GpuDeviceContext gpu)
     {
@@ -64,7 +67,7 @@ public sealed class GpuFrameConverter : IDisposable
     }
 
     /// <summary>
-    /// 入力テクスチャ（HW デコード出力）を色変換し、<paramref name="ring"/> の指定スロットの共有テクスチャへ Blt する。
+    /// 入力テクスチャ（HW デコード出力）を色変換し、指定スロットの共有テクスチャへ書く。
     /// enumerator/processor は必要なら生成し、InputView は ArraySlice ごとにキャッシュする。
     /// </summary>
     /// <param name="inputTexturePtr">HW デコード出力の <see cref="ID3D11Texture2D"/> の生ポインタ（AVFrame.data[0]）。</param>
@@ -81,10 +84,20 @@ public sealed class GpuFrameConverter : IDisposable
             ?? throw new InvalidOperationException("VideoContext が無い環境のため GPU 色変換を実行できません");
 
         EnsureProcessor(width, height);
+        if (color.IsPq2020)
+        {
+            if (color.IsFullRange) throw new NotSupportedException("フルレンジPQはCPUで変換する");
+            using var enumerator1 = _enumerator!.QueryInterface<ID3D11VideoProcessorEnumerator1>();
+            using var source = new ID3D11Texture2D(inputTexturePtr);
+            Marshal.AddRef(inputTexturePtr);
+            if (!enumerator1.CheckVideoProcessorFormatConversion(source.Description.Format, ColorSpaceType.YcbcrStudioG2084LeftP2020,
+                Format.R10G10B10A2_UNorm,ColorSpaceType.RgbFullG2084NoneP2020))
+                throw new NotSupportedException("このGPUではPQの10bit色変換に対応していない");
+        }
         ring.SetEnumerator(_enumerator!);
 
         var inputView = GetOrCreateInputView(inputTexturePtr, (uint)subResourceIndex);
-        var outputView = ring.GetOutputView(slotIndex);
+        var outputView = color.IsPq2020 ? ring.GetHdrOutputView(slotIndex) : ring.GetOutputView(slotIndex);
 
         ApplyColorSpaces(color);
 
@@ -98,6 +111,12 @@ public sealed class GpuFrameConverter : IDisposable
             InputSurface = inputView,
         };
         videoContext.VideoProcessorBlt(_processor!, outputView, outputFrame: 0, new[] { stream }).CheckError();
+        if (color.IsPq2020)
+        {
+            _hdrMapper ??= new HdrGpuToneMapper(_gpu.Device, _gpu.ImmediateContext);
+            _hdrMapper.Convert(ring.GetHdrTexture(slotIndex), ring.GetSdrTexture(slotIndex));
+        }
+        ring.SetHdr(slotIndex, color.IsPq2020);
 
         // 共有テクスチャへの命令を送信する。voutとの完了順序はリングのGPUフェンスで保証する。
         _gpu.ImmediateContext.Flush();
@@ -146,6 +165,13 @@ public sealed class GpuFrameConverter : IDisposable
         DiagnosticLog.Write("gpuConvert", $"VideoProcessor 生成 size={width}x{height}（source/dest rect を実映像サイズへ固定）");
     }
 
+    internal void UploadSdr(IntPtr pixels, int stride, GpuVideoFrameRing ring, int slotIndex)
+    {
+        _gpu.ImmediateContext.UpdateSubresource(ring.GetSdrTexture(slotIndex),0,null,pixels,(uint)stride,0);
+        ring.SetHdr(slotIndex,false);
+        _gpu.ImmediateContext.Flush();
+    }
+
     private ID3D11VideoProcessorInputView GetOrCreateInputView(IntPtr inputTexturePtr, uint arraySlice)
     {
         if (inputTexturePtr != _inputTexturePtr)
@@ -184,6 +210,17 @@ public sealed class GpuFrameConverter : IDisposable
     {
         if (_lastColor is ColorInfo prev && prev == color) return;
 
+        if (color.IsPq2020)
+        {
+            using var context = _gpu.VideoContext!.QueryInterface<ID3D11VideoContext1>();
+            context.VideoProcessorSetStreamColorSpace1(_processor!,0,
+                ColorSpaceType.YcbcrStudioG2084LeftP2020);
+            context.VideoProcessorSetOutputColorSpace1(_processor!,ColorSpaceType.RgbFullG2084NoneP2020);
+            _lastColor=color;
+            DiagnosticLog.Write("gpuConvert", "BT.2020/PQ 10bit変換 + SDRトーンマッピング");
+            return;
+        }
+
         // D3D11_VIDEO_PROCESSOR_COLOR_SPACE 相当。入力は YCbCr（Matrix と Nominal_Range が効く）。
         // Nominal_Range: 1=16-235(Limited)、2=0-255(Full)。
         var input = new VideoProcessorColorSpace
@@ -214,6 +251,7 @@ public sealed class GpuFrameConverter : IDisposable
 
     public void Dispose()
     {
+        _hdrMapper?.Dispose(); _hdrMapper=null;
         DisposeInputViews();
         DisposeProcessor();
     }

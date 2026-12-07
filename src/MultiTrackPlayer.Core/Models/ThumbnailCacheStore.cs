@@ -57,6 +57,7 @@ public static class ThumbnailCacheStore
         {
             var json = File.ReadAllText(jsonPath, Encoding.UTF8);
             var entry = JsonSerializer.Deserialize<ThumbnailSheetEntry>(json);
+            if (entry?.ColorConversionVersion != 2) return null;
             if (hash == null && entry?.Retired == true) return null;
             // 移行済みの旧パスキャッシュは、内容キーが検証されるまで再使用しない。
             if (entry?.ContentHash != hash) return null;
@@ -93,6 +94,7 @@ public static class ThumbnailCacheStore
         var jsonPath = Path.ChangeExtension(sheet.SheetPath, ".json");
         var entry = new ThumbnailSheetEntry
         {
+            ColorConversionVersion = 2,
             ContentHash = contentHash,
             ImageHash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(sheet.SheetPath))),
             Columns = sheet.Columns,
@@ -200,6 +202,8 @@ public static class ThumbnailCacheStore
 
     private class ThumbnailSheetEntry
     {
+        [JsonPropertyName("colorConversionVersion")]
+        public int ColorConversionVersion { get; set; }
         [JsonPropertyName("retired")]
         public bool Retired { get; set; }
         [JsonPropertyName("contentHash")]

@@ -16,6 +16,7 @@ public unsafe class VideoDecoder : IDisposable
     // 「内部バッファを新規確保して成功を返す」ため、プールには何も書かれず黒画面になる
     // （実機検証で確認済み）。単スレッド sws_scale が正しい経路。
     private SwsContext* _swsCtx;
+    private readonly HdrFrameConverter _hdrConverter = new();
     private readonly int _streamIndex;
     private readonly AVRational _timeBase;
     private bool _useHw;
@@ -257,7 +258,7 @@ public unsafe class VideoDecoder : IDisposable
         // color_range: JPEG=フルレンジ(0-255)、それ以外(MPEG/未指定)=リミテッド(16-235)。
         bool isFullRange = frame->color_range == AVColorRange.Jpeg;
 
-        return new ColorInfo(isBt709, isFullRange);
+        return new ColorInfo(isBt709, isFullRange, HdrFrameConverter.IsPq(frame));
     }
 
     /// <summary>
@@ -281,6 +282,7 @@ public unsafe class VideoDecoder : IDisposable
                     swFrame = av_frame_alloc();
                     int ret = av_hwframe_transfer_data(swFrame, frame, 0);
                     if (ret < 0) return false;
+                    av_frame_copy_props(swFrame, frame);
                     frame = swFrame;
                 }
                 // else: コーデックがソフトウェアデコードにフォールバック済みのため直接使用
@@ -289,6 +291,14 @@ public unsafe class VideoDecoder : IDisposable
             int w = frame->width;
             int h = frame->height;
             if (w <= 0 || h <= 0) return false;
+
+            if (HdrFrameConverter.IsPq(frame))
+            {
+                _hdrConverter.Convert(frame, (byte*)dst, dstStride, w, h);
+                width = w;
+                height = h;
+                return true;
+            }
 
             var srcFmt = (AVPixelFormat)frame->format;
 
@@ -325,6 +335,7 @@ public unsafe class VideoDecoder : IDisposable
 
     public void Dispose()
     {
+        _hdrConverter.Dispose();
         if (_swsCtx != null) { sws_freeContext(_swsCtx); _swsCtx = null; }
         if (_hwCtx != null) { AVBufferRef* h = _hwCtx; av_buffer_unref(&h); _hwCtx = null; }
         if (_ctx != null) { AVCodecContext* c = _ctx; avcodec_free_context(&c); _ctx = null; }

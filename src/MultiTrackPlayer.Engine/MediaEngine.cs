@@ -558,7 +558,8 @@ public unsafe class MediaEngine : IMediaEngine
             Duration = TimeSpan.FromSeconds(durationSec),
             Width = videoStream != null ? videoStream->codecpar->width : 0,
             Height = videoStream != null ? videoStream->codecpar->height : 0,
-            HasHdr = false,
+            HasHdr = videoStream != null && videoStream->codecpar->color_trc == AVColorTransferCharacteristic.Smpte2084
+                && videoStream->codecpar->color_primaries == AVColorPrimaries.Bt2020,
             VideoStreamIndex = _videoDecoder?.StreamIndex ?? -1,
             AudioTracks = audioTracks,
             Chapters = _chapters
