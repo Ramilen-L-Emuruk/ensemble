@@ -133,8 +133,7 @@ public partial class MainWindow : Window
                 _vm.Playlist.AddFiles(files);
                 _vm.OpenFile(files[0]);
             }
-            // 設定が既定値へ戻ったことは、開いたファイル名の表示より優先して伝えたい。
-            // OSD は 1 つしか出せないので、上書きされないよう最後に出す
+            // 起動後の設定復元通知は、ファイルを開く処理が終わってから操作OSDへ表示する。
             if (_vm.Settings.WasRestoredToDefaults)
                 _vm.ShowOsd("設定を読み込めなかったため既定値で起動しました");
         };

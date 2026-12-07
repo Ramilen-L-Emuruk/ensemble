@@ -29,7 +29,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private PlaybackState _playbackState = PlaybackState.Stopped;
     [ObservableProperty] private TimeSpan _position;
     [ObservableProperty] private TimeSpan _duration;
-    [ObservableProperty] private MediaInfo? _currentMedia;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(MediaTitle))] private MediaInfo? _currentMedia;
+    public string MediaTitle => CurrentMedia == null ? string.Empty : System.IO.Path.GetFileName(CurrentMedia.FilePath);
     [ObservableProperty] private ThumbnailSheet? _thumbnailSheet;
     [ObservableProperty] private double _playbackSpeed = 1.0;
     [ObservableProperty] private double _masterVolume = AudioVolume.DefaultPercent;
@@ -39,8 +40,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private bool _isDebugMode;
     [ObservableProperty] private bool _isMasterMuted;
     [ObservableProperty] private string _osdText = string.Empty;
+    [ObservableProperty] private bool _isTitleNoticeVisible;
 
     private readonly DispatcherTimer _osdTimer = new() { Interval = TimeSpan.FromSeconds(1.2) };
+    private readonly DispatcherTimer _titleNoticeTimer = new() { Interval = TimeSpan.FromSeconds(1.2) };
     // UI スレッドの応答遅れを診断ログへ残す（診断ログが無効の間は何もしない）。
     // ViewModel は UI スレッドで作られるので、ここで掴む Dispatcher が UI スレッドのもの
     private readonly UiResponsivenessProbe _uiResponsivenessProbe = new(Dispatcher.CurrentDispatcher);
@@ -55,6 +58,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     public MainViewModel()
     {
         _osdTimer.Tick += (_, _) => { _osdTimer.Stop(); OsdText = string.Empty; };
+        _titleNoticeTimer.Tick += (_, _) => { _titleNoticeTimer.Stop(); IsTitleNoticeVisible = false; };
         Engine.PositionChanged += (_, pos) =>
         {
             Position = pos;
@@ -441,6 +445,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private void ResetMediaState()
     {
         Thumbnails.Cancel();
+        _titleNoticeTimer.Stop();
+        IsTitleNoticeVisible = false;
         CurrentMedia = null;
         Duration = TimeSpan.Zero;
         Position = TimeSpan.Zero;
@@ -569,7 +575,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         RefreshChapters();
         Engine.Play();
-        ShowOsd(System.IO.Path.GetFileName(path));
+        _titleNoticeTimer.Stop();
+        IsTitleNoticeVisible = true;
+        _titleNoticeTimer.Start();
         _ = Engine.ResolveChapterIdentityAsync();
     }
 
@@ -769,6 +777,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         // 破棄後にティックが後追いで発生し、閉じたウィンドウのバインド先を触るのを防ぐ
         _osdTimer.Stop();
         _uiResponsivenessProbe.Dispose();
+        _titleNoticeTimer.Stop();
         Thumbnails.Cancel();
         // ネイティブ資源の解放を含むため例外を投げうる。ここで漏らすとウィンドウを
         // 閉じている最中にアプリが落ちるので、記録に留めて終了処理は続行する
