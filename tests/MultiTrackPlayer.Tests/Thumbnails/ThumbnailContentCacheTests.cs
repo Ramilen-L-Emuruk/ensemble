@@ -78,6 +78,18 @@ public sealed class ThumbnailContentCacheTests : IDisposable
         Assert.NotNull(error);
     }
 
+    [Fact]
+    public void PreviousToneMappingCache_IsRegeneratedWithoutDeletingSource()
+    {
+        var saved=ThumbnailCacheStore.SaveContent(Source(),Hash,directory:_directory);
+        string index=Path.ChangeExtension(saved.SheetPath,".json");
+        File.WriteAllText(index,File.ReadAllText(index).Replace("\"colorConversionVersion\":2","\"colorConversionVersion\":1"));
+        Assert.Null(ThumbnailCacheStore.LoadContent(Hash,out _,_directory));
+        Assert.True(File.Exists(saved.SheetPath));
+        ThumbnailCacheStore.SaveContent(Source(),Hash,directory:_directory);
+        Assert.NotNull(ThumbnailCacheStore.LoadContent(Hash,out _,_directory));
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_directory)) Directory.Delete(_directory, true);

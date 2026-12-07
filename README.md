@@ -52,6 +52,7 @@ src/
 │   │                         映像書き込み戦略（GpuFrameSink / CpuFrameSink）
 │   ├── Rendering/            GPU描画（デコード/色変換用と表示用のD3D11デバイス分離・GpuSharedFence同期・
 │   │                         スワップチェーンのvsync提示・FrameWaitPolicyのタイムアウト判定）
+│   │                         HdrToneMapper / HdrFrameConverter / HdrGpuToneMapper（PQ/BT.2020のSDR変換とHDR10出力）
 │   ├── Video/                映像フレームリング（GPU/CPU）・SlotSequencer・due選択・VideoCatchUpPolicyの遅延回復判定
 │   ├── Sync/                 audio-master 再生クロック・シーク後のプリロール待ち合わせ
 │   ├── Audio/                マルチトラックミキサー・トラック状態

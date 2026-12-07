@@ -9,6 +9,7 @@ namespace MultiTrackPlayer.Engine.Video;
 /// GPU ゼロコピー描画用の固定長リング。各スロットは共有可能な BGRA テクスチャ（<see cref="Format.B8G8R8A8_UNorm"/>,
 /// <see cref="ResourceUsage.Default"/>, <see cref="BindFlags.RenderTarget"/>, <see cref="ResourceOptionFlags.Shared"/>）を持ち、
 /// 書き込み側（<c>GpuFrameConverter</c>）が <see cref="ID3D11VideoProcessorOutputView"/> 経由で VideoProcessorBlt の出力先に使う。
+/// PQ入力時は同じスロットに10bit RGB/PQテクスチャも持つ。BGRAはSDR/WPF用、10bitはHDR10提示用。
 /// 読み取り側（UI）へは <see cref="GpuRingFrame.SharedHandle"/> を渡し、別デバイスから共有ハンドルで開いて描画する。
 ///
 /// 状態機械（Free/Writing/Ready/Leased・シーク世代・Flush/EOF・Close）は <see cref="SlotSequencer"/> に委譲し、
@@ -35,6 +36,10 @@ public sealed class GpuVideoFrameRing : IVideoFrameRing
         public ulong WriteValue;
         public ulong ReadValue;
         public ID3D11VideoProcessorOutputView? OutputView;
+        public ID3D11Texture2D? HdrTexture;
+        public ID3D11VideoProcessorOutputView? HdrOutputView;
+        public IntPtr HdrHandle;
+        public bool IsHdr;
         public int Width, Height;
     }
 
@@ -72,6 +77,8 @@ public sealed class GpuVideoFrameRing : IVideoFrameRing
         {
             p.OutputView?.Dispose();
             p.OutputView = null;
+            p.HdrOutputView?.Dispose();
+            p.HdrOutputView = null;
         }
     }
 
@@ -133,8 +140,32 @@ public sealed class GpuVideoFrameRing : IVideoFrameRing
     }
 
     /// <summary>リース中スロットの共有ハンドルと生成番号。ハンドル再利用でも古いキャッシュを使わない。</summary>
-    internal (IntPtr Handle, long Version) GetSharedTexture(int slotIndex)
-        => (_payloads[slotIndex].SharedHandle, _payloads[slotIndex].Version);
+    internal (IntPtr Handle, long Version) GetSharedTexture(int slotIndex, bool hdr = false)
+        => (hdr ? _payloads[slotIndex].HdrHandle : _payloads[slotIndex].SharedHandle, _payloads[slotIndex].Version);
+
+    internal bool IsHdr(int slotIndex) => _payloads[slotIndex].IsHdr;
+    internal void SetHdr(int slotIndex, bool hdr) => _payloads[slotIndex].IsHdr = hdr;
+    internal ID3D11Texture2D GetSdrTexture(int slotIndex) => _payloads[slotIndex].Texture!;
+    internal ID3D11Texture2D GetHdrTexture(int slotIndex)
+    {
+        var p = _payloads[slotIndex];
+        if (p.HdrTexture == null)
+        {
+            var pair = CreateSlotTexture(p.Width,p.Height,Format.R10G10B10A2_UNorm);
+            p.HdrTexture=pair.Texture;
+            p.HdrHandle=pair.SharedHandle;
+        }
+        return p.HdrTexture;
+    }
+
+    internal ID3D11VideoProcessorOutputView GetHdrOutputView(int slotIndex)
+    {
+        var p=_payloads[slotIndex];
+        var texture=GetHdrTexture(slotIndex);
+        return p.HdrOutputView ??= _gpu.VideoDevice!.CreateVideoProcessorOutputView(texture,_enumerator!,
+            new VideoProcessorOutputViewDescription { ViewDimension=VideoProcessorOutputViewDimension.Texture2D,
+                Texture2D=new Texture2DVideoProcessorOutputView { MipSlice=0 } });
+    }
 
     public void CommitWrite(int slotIndex, double ptsSeconds)
     {
@@ -235,13 +266,13 @@ public sealed class GpuVideoFrameRing : IVideoFrameRing
     /// スロット用の共有 BGRA テクスチャと共有ハンドルを新規に作る。呼び出し側は成功した戻り値を
     /// スロットへ入れてから旧リソースを解放すること（alloc-then-free）。
     /// </summary>
-    private (ID3D11Texture2D Texture, IntPtr SharedHandle) CreateSlotTexture(int width, int height)
+    private (ID3D11Texture2D Texture, IntPtr SharedHandle) CreateSlotTexture(int width, int height, Format format = Format.B8G8R8A8_UNorm)
     {
         // 別デバイス（描画側）から共有ハンドルで開けるよう Shared フラグ付きの BGRA レンダーターゲットを作る。
         var texture = _gpu.Device.CreateTexture2D(
-            Format.B8G8R8A8_UNorm, (uint)width, (uint)height, arraySize: 1, mipLevels: 1,
+            format, (uint)width, (uint)height, arraySize: 1, mipLevels: 1,
             initialData: null,
-            bindFlags: BindFlags.RenderTarget,
+            bindFlags: BindFlags.RenderTarget | BindFlags.ShaderResource,
             miscFlags: ResourceOptionFlags.Shared,
             usage: ResourceUsage.Default,
             cpuAccessFlags: CpuAccessFlags.None);
@@ -264,6 +295,9 @@ public sealed class GpuVideoFrameRing : IVideoFrameRing
 
     private static void DisposePayloadResources(Payload p)
     {
+        p.HdrOutputView?.Dispose(); p.HdrOutputView=null;
+        p.HdrTexture?.Dispose(); p.HdrTexture=null;
+        p.HdrHandle=IntPtr.Zero; p.IsHdr=false;
         p.OutputView?.Dispose();
         p.OutputView = null;
         p.Texture?.Dispose();

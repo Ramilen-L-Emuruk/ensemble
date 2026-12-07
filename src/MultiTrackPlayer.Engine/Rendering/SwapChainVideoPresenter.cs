@@ -63,6 +63,12 @@ public sealed class SwapChainVideoPresenter : IDisposable
     private readonly Dictionary<int, (long Version, ID3D11Texture2D Texture)> _sharedTextures = new();
     private long _lastWaitTimeoutLogTicks;
     private bool _readNeedsSignal;
+    private bool _hdrOutput;
+    private bool _displayHdr;
+    private long _lastDisplayCheck;
+    private bool _hdrRejected;
+    private string? _outputName;
+    private IDXGIFactory1? _outputFactory;
     private IDXGISwapChain2 _swapChain = null!;
     // FrameLatencyWaitableObject は呼び出し側が CloseHandle する責任を持つ（swapChain の Dispose では閉じない）
     private IntPtr _waitableHandle;
@@ -106,7 +112,7 @@ public sealed class SwapChainVideoPresenter : IDisposable
         var desc = new SwapChainDescription1
         {
             Width = (uint)_width, Height = (uint)_height,
-            Format = Format.B8G8R8A8_UNorm,
+            Format = _hdrOutput ? Format.R10G10B10A2_UNorm : Format.B8G8R8A8_UNorm,
             SampleDescription = new SampleDescription(1, 0),
             BufferUsage = Usage.RenderTargetOutput, BufferCount = BufferCount,
             Scaling = Scaling.Stretch, SwapEffect = SwapEffect.FlipDiscard,
@@ -114,6 +120,14 @@ public sealed class SwapChainVideoPresenter : IDisposable
         };
         using var swapChain1 = factory.CreateSwapChainForHwnd(_device, _hwnd, desc);
         _swapChain = swapChain1.QueryInterface<IDXGISwapChain2>();
+        if (_hdrOutput)
+        {
+            using var swap3 = _swapChain.QueryInterface<IDXGISwapChain3>();
+            var support=swap3.CheckColorSpaceSupport(ColorSpaceType.RgbFullG2084NoneP2020);
+            if ((support & SwapChainColorSpaceSupportFlags.Present) == 0)
+                throw new InvalidOperationException("HDR10出力に対応していない");
+            swap3.SetColorSpace1(ColorSpaceType.RgbFullG2084NoneP2020);
+        }
         _swapChain.MaximumFrameLatency = 1;
         _waitableHandle = _swapChain.FrameLatencyWaitableObject;
         factory.MakeWindowAssociation(_hwnd, WindowAssociationFlags.IgnoreAltEnter);
@@ -127,7 +141,7 @@ public sealed class SwapChainVideoPresenter : IDisposable
         DisposeClearViews();
         // 同じHWNDに作り直す前に、旧バックバッファへの参照と遅延解放を処理する。
         _context.ClearState();
-        _swapChain.Dispose();
+        _swapChain?.Dispose();
         _swapChain = null!;
         _context.Flush();
         CloseWaitHandle();
@@ -180,7 +194,36 @@ public sealed class SwapChainVideoPresenter : IDisposable
     /// <summary>リングのスロットテクスチャ（BGRA・映像サイズ）をバックバッファへコピーする。</summary>
     public void Render(GpuVideoFrameRing ring, int slotIndex)
     {
-        var (handle, version) = ring.GetSharedTexture(slotIndex);
+        long now=Environment.TickCount64;
+        if (now-_lastDisplayCheck>=1000)
+        {
+            _lastDisplayCheck=now;
+            try
+            {
+                var description=GetCurrentOutputDescription();
+                bool detected=description.ColorSpace == ColorSpaceType.RgbFullG2084NoneP2020;
+                if(_displayHdr!=detected || _outputName!=description.DeviceName) _hdrRejected=false;
+                _displayHdr=detected;
+                _outputName=description.DeviceName;
+            }
+            catch { _displayHdr=false; }
+        }
+        bool hdr=_displayHdr && !_hdrRejected && ring.IsHdr(slotIndex);
+        if (_hdrOutput != hdr)
+        {
+            _hdrOutput=hdr;
+            foreach(var item in _sharedTextures.Values) item.Texture.Dispose();
+            _sharedTextures.Clear();
+            try { RecreateSwapChain(); }
+            catch (Exception ex) when (hdr)
+            {
+                DiagnosticLog.Write("d3dPresenter",$"HDR出力の生成に失敗したためSDRへ切替: {ex.Message}");
+                _hdrOutput=false; _hdrRejected=true;
+                RecreateSwapChain();
+            }
+            DiagnosticLog.Write("d3dPresenter",_hdrOutput ? "HDR10/PQ出力" : "SDR/sRGB出力");
+        }
+        var (handle, version) = ring.GetSharedTexture(slotIndex,_hdrOutput);
         if (!_sharedTextures.TryGetValue(slotIndex, out var cached) || cached.Version != version)
         {
             var opened = _device.OpenSharedResource<ID3D11Texture2D>(handle);
@@ -198,6 +241,37 @@ public sealed class SwapChainVideoPresenter : IDisposable
         ring.SetReadValue(slotIndex, _readFence!.Signal());
         _readNeedsSignal = false;
     }
+
+    private OutputDescription1 GetCurrentOutputDescription()
+    {
+        // 出力の色特性はfactoryのスナップショット。HDR設定変更後は新しいfactoryから再列挙する。
+        if(_outputFactory == null || !_outputFactory.IsCurrent)
+        {
+            var replacement=DXGI.CreateDXGIFactory1<IDXGIFactory1>();
+            _outputFactory?.Dispose();
+            _outputFactory=replacement;
+        }
+        IntPtr monitor=MonitorFromWindow(_hwnd,2); // MONITOR_DEFAULTTONEAREST
+        for(uint adapterIndex=0;_outputFactory.EnumAdapters1(adapterIndex,out var adapter).Success;adapterIndex++)
+        {
+            using(adapter)
+            {
+                for(uint outputIndex=0;adapter.EnumOutputs(outputIndex,out var output).Success;outputIndex++)
+                {
+                    using(output)
+                    {
+                        if(output.Description.Monitor!=monitor) continue;
+                        using var output6=output.QueryInterface<IDXGIOutput6>();
+                        return output6.Description1;
+                    }
+                }
+            }
+        }
+        throw new InvalidOperationException("ウィンドウの現在の出力先が見つからない");
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromWindow(IntPtr hwnd,uint flags);
 
     /// <summary>例外でも発行済み読み取りの後ろへフェンスを置き、リースを安全に返せるようにする。</summary>
     internal bool TryFinishRead(GpuVideoFrameRing ring, int slotIndex)
@@ -362,6 +436,7 @@ public sealed class SwapChainVideoPresenter : IDisposable
 
     public void Dispose()
     {
+        _outputFactory?.Dispose(); _outputFactory=null;
         DisposeClearViews();
         foreach (var entry in _sharedTextures.Values) entry.Texture.Dispose();
         _sharedTextures.Clear();
