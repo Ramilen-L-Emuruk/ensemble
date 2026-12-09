@@ -20,6 +20,7 @@
 - **キーバインドのカスタマイズ**: ショートカットキーの設定・確認
 - **デバッグウィンドウ**: 再生パイプラインの内部状態確認用
 - **タイトルと操作メッセージの分離**: 左上の上段にタイトル、下段に操作結果を表示。フルスクリーンではシークバーと同時にタイトルを再表示する
+- **映像のマウス操作**: ダブルクリックで全画面切替、Ctrl＋ホイールでカーソル基準の拡大・縮小、拡大中の左ドラッグで移動。Ctrl＋0で倍率と位置を戻す
 
 ## 動作環境
 
@@ -42,6 +43,9 @@
 src/
 ├── MultiTrackPlayer.Core/    モデル・インターフェース（依存なし。ViewModel・エンジンから切り出した純ロジックを含む）
 │   ├── Models/AudioVolume.cs マスター・トラック音量の上限・既定値・増幅率の検証
+│   ├── Models/VideoViewport.cs カーソル基準ズームとドラッグの共通表示範囲
+│   ├── Models/VideoAudioSettingsStore.cs 内容キーのトラック音量・ミュート保存と識別中の編集保護
+│   ├── Models/VideoAudioSettingsSession.cs フォルダ既定・保存値・識別中の操作の合成
 │   ├── Models/ChapterContentStore.cs 内容キーの保存・競合検出・取り込み候補
 │   ├── Models/ChapterPersistenceSession.cs 識別中の編集と保存先切替
 │   ├── Models/ChapterLegacyDiscovery.cs ログから旧パス保存キーを照合
@@ -53,9 +57,11 @@ src/
 │   ├── Rendering/            GPU描画（デコード/色変換用と表示用のD3D11デバイス分離・GpuSharedFence同期・
 │   │                         スワップチェーンのvsync提示・FrameWaitPolicyのタイムアウト判定）
 │   │                         HdrToneMapper / HdrFrameConverter / HdrGpuToneMapper（PQ/BT.2020のSDR変換とHDR10出力）
+│   │                         GpuShaderCompiler / GpuVideoViewportRenderer（共通シェーダーコンパイル・GPUでの映像拡大）
 │   ├── Video/                映像フレームリング（GPU/CPU）・SlotSequencer・due選択・VideoCatchUpPolicyの遅延回復判定
 │   ├── Sync/                 audio-master 再生クロック・シーク後のプリロール待ち合わせ
 │   ├── Audio/                マルチトラックミキサー・トラック状態
+│   │                         VideoAudioSettingsPersistence.cs（動画別音声設定の識別と保存・復元）
 │   ├── Thumbnails/           シークバー用サムネイル生成・キャッシュ
 │   ├── Utilities/            ハードウェアデバイス生成等のユーティリティ
 │   │                         ChapterFileIdentity.cs（SHA-256とファイルIDキャッシュ）、ChapterIdentityJob.cs（非同期識別）

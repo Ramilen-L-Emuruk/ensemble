@@ -38,6 +38,10 @@ public partial class MainWindow : Window
     private bool? _videoHostVisible;
     private WindowState _prevWindowState;
     private WindowStyle _prevWindowStyle;
+    private VideoViewport _videoViewport = VideoViewport.Fit;
+    private VideoViewport? _dragViewport;
+    private Point _dragStart;
+    private bool _gestureDragged;
     // OnRendering 1回の処理時間調査用（ドロップ調査ログ専用）。1フレーム予算(60fpsで約16.7ms)の
     // 半分を超えたときだけ記録し、TryGetFrame と WritePixels のどちらが重いか切り分ける
     private const double RenderCostLogThresholdMs = 8.0;
@@ -47,6 +51,8 @@ public partial class MainWindow : Window
         InitializeComponent();
         DataContext = _vm;
         _kb.Load();
+        VideoHost.PointerInput += HandleVideoPointer;
+        Deactivated += (_,_) => EndVideoDrag();
 
         // チャプターの変更をマーカーへ反映する配線（漏れの経緯は SeekBarChapterSync の doc を参照）
         _seekBarChapters = new SeekBarChapterSync(SeekBar);
@@ -93,6 +99,8 @@ public partial class MainWindow : Window
                 _lastRenderedPts = TimeSpan.MinValue;
                 // 別ファイルでの新たな描画異常も記録できるよう、抑止フラグを戻す
                 _renderErrorLogged = false;
+                EndVideoDrag();
+                _videoViewport=VideoViewport.Fit;
                 UpdateVideoHostLayout();
                 UpdateOverlayBounds();
             }
@@ -115,6 +123,7 @@ public partial class MainWindow : Window
             // 案Y: 映像子ウィンドウが airspace で最前面になり OSD が隠れるため、透過オーバーレイを
             // その上に重ねて追従表示する（段階2-2a）。VideoHost のサイズ・ウィンドウ位置・状態変化で再配置する。
             _overlay = new AirspaceOverlayWindow { Owner = this, DataContext = _vm };
+            AttachOverlayVideoInput(_overlay);
             // フルスクリーン中は下部オーバーレイ（シークバー）がマウス入力を受けるため、その上へ
             // ファイルをドロップされても開けるよう、本ウィンドウと同じ処理へ委譲する
             _overlay.AllowDrop = true;
@@ -226,6 +235,7 @@ public partial class MainWindow : Window
 
     private void VideoArea_SizeChanged(object sender, SizeChangedEventArgs e)
     {
+        EndVideoDrag();
         UpdateVideoHostLayout();
         UpdateOverlayBounds();
     }
@@ -256,6 +266,9 @@ public partial class MainWindow : Window
             // 未オープン（ドロップ待ち）時は映像面を出さない
             VideoHost.Width = 0;
             VideoHost.Height = 0;
+            VideoViewportClip.Width=0;
+            VideoViewportClip.Height=0;
+            _vm.Engine.SetVideoViewport(VideoViewport.Fit);
             return;
         }
 
@@ -266,11 +279,128 @@ public partial class MainWindow : Window
         ComputeLetterbox(areaW, areaH, media.Width, media.Height, out double hostW, out double hostH);
         VideoHost.Width = hostW;
         VideoHost.Height = hostH;
+        VideoViewportClip.Width=hostW;
+        VideoViewportClip.Height=hostH;
+        ApplyVideoViewport();
     }
+
+    private void ApplyVideoViewport()
+    {
+        double zoom=_videoViewport.Zoom;
+        double width=VideoViewportClip.Width, height=VideoViewportClip.Height;
+        VideoImage.RenderTransform=double.IsFinite(width) && double.IsFinite(height)
+            ? new MatrixTransform(zoom,0,0,zoom,-_videoViewport.Left*zoom*width,-_videoViewport.Top*zoom*height)
+            : Transform.Identity;
+        _vm.Engine.SetVideoViewport(_videoViewport);
+    }
+
+    private Rect VideoDisplayRect => new((VideoArea.ActualWidth-VideoViewportClip.Width)/2,
+        (VideoArea.ActualHeight-VideoViewportClip.Height)/2,VideoViewportClip.Width,VideoViewportClip.Height);
+
+    private bool HandleVideoPointer(VideoPointerKind kind,Point screenPoint,int delta)
+    {
+        if(_vm.CurrentMedia is not { Width: >0,Height: >0 }) return false;
+        Point point=VideoArea.PointFromScreen(screenPoint);
+        Rect rect=VideoDisplayRect;
+        if(rect.Width<=0 || rect.Height<=0) return false;
+        switch(kind)
+        {
+            case VideoPointerKind.DoubleClick:
+                if(_gestureDragged) { _gestureDragged=false; return true; }
+                if(!rect.Contains(point)) return false;
+                EndVideoDrag();
+                Dispatcher.BeginInvoke(DispatcherPriority.Input,new Action(ToggleFullscreen));
+                return true;
+            case VideoPointerKind.Wheel:
+                if(!Keyboard.Modifiers.HasFlag(ModifierKeys.Control) || !rect.Contains(point)) return false;
+                EndVideoDrag();
+                _videoViewport=_videoViewport.Wheel(delta,(point.X-rect.X)/rect.Width,(point.Y-rect.Y)/rect.Height);
+                ApplyVideoViewport();
+                return true;
+            case VideoPointerKind.Down:
+                _gestureDragged=false;
+                if(!rect.Contains(point) || _videoViewport.Zoom==1) return false;
+                Focus();
+                _dragStart=point;
+                _dragViewport=_videoViewport;
+                return true;
+            case VideoPointerKind.Move:
+                if(_dragViewport==null) return false;
+                Vector offset=point-_dragStart;
+                if(!_gestureDragged && Math.Abs(offset.X)<SystemParameters.MinimumHorizontalDragDistance
+                    && Math.Abs(offset.Y)<SystemParameters.MinimumVerticalDragDistance) return true;
+                _gestureDragged=true;
+                _videoViewport=_dragViewport.Drag(offset.X/rect.Width,offset.Y/rect.Height);
+                ApplyVideoViewport();
+                return true;
+            case VideoPointerKind.Up:
+            case VideoPointerKind.Cancel:
+                bool dragging=_dragViewport!=null;
+                EndVideoDrag();
+                return dragging;
+            default: return false;
+        }
+    }
+
+    private void EndVideoDrag()
+    {
+        _dragViewport=null;
+        VideoHost.ReleasePointerCapture();
+        if(Mouse.Captured==VideoArea || _overlay!=null && Mouse.Captured==_overlay) Mouse.Capture(null);
+    }
+
+    private void AttachOverlayVideoInput(AirspaceOverlayWindow overlay)
+    {
+        // 透過部分は下の映像へ届く。タイトル等の不透明部分だけを転送し、シークバーは除外する。
+        overlay.PreviewMouseLeftButtonDown += (_,e) =>
+        {
+            Point point=e.GetPosition(overlay);
+            if(overlay.IsTransportPoint(point)) return;
+            var kind=e.ClickCount==2 ? VideoPointerKind.DoubleClick : VideoPointerKind.Down;
+            if(HandleVideoPointer(kind,overlay.PointToScreen(point),0))
+            {
+                if(kind==VideoPointerKind.Down) overlay.CaptureMouse();
+                e.Handled=true;
+            }
+        };
+        overlay.PreviewMouseMove += (_,e) =>
+        {
+            if(Mouse.Captured==overlay)
+                e.Handled=HandleVideoPointer(VideoPointerKind.Move,overlay.PointToScreen(e.GetPosition(overlay)),0);
+        };
+        overlay.PreviewMouseLeftButtonUp += (_,e) =>
+        {
+            if(Mouse.Captured==overlay)
+                e.Handled=HandleVideoPointer(VideoPointerKind.Up,overlay.PointToScreen(e.GetPosition(overlay)),0);
+        };
+        overlay.PreviewMouseWheel += (_,e) =>
+        {
+            Point point=e.GetPosition(overlay);
+            if(!overlay.IsTransportPoint(point)) e.Handled=HandleVideoPointer(VideoPointerKind.Wheel,overlay.PointToScreen(point),e.Delta);
+        };
+        overlay.LostMouseCapture += (_,_) => EndVideoDrag();
+    }
+
+    private void VideoArea_MouseDown(object sender,MouseButtonEventArgs e)
+    {
+        var kind=e.ClickCount==2 ? VideoPointerKind.DoubleClick : VideoPointerKind.Down;
+        if(HandleVideoPointer(kind,VideoArea.PointToScreen(e.GetPosition(VideoArea)),0))
+        {
+            if(kind==VideoPointerKind.Down) VideoArea.CaptureMouse();
+            e.Handled=true;
+        }
+    }
+    private void VideoArea_MouseUp(object sender,MouseButtonEventArgs e)
+        => e.Handled=HandleVideoPointer(VideoPointerKind.Up,VideoArea.PointToScreen(e.GetPosition(VideoArea)),0);
+    private void VideoArea_MouseMove(object sender,MouseEventArgs e)
+        => e.Handled=HandleVideoPointer(VideoPointerKind.Move,VideoArea.PointToScreen(e.GetPosition(VideoArea)),0);
+    private void VideoArea_MouseWheel(object sender,MouseWheelEventArgs e)
+        => e.Handled=HandleVideoPointer(VideoPointerKind.Wheel,VideoArea.PointToScreen(e.GetPosition(VideoArea)),e.Delta);
+    private void VideoArea_LostMouseCapture(object sender,MouseEventArgs e) => EndVideoDrag();
 
     // 映像アスペクト比を維持したレターボックス矩形（VideoArea 内での表示サイズ）を求める。
     // GPU 経路の VideoHost（子ウィンドウ）をこの矩形に合わせることで映像の歪みを防ぐ
-    // （CPU 経路の VideoImage は Stretch=Uniform が同じ矩形を自前で算出する）。
+    // （WPF 経路も同じ矩形のクリップ領域に VideoImage を配置する）。
     private static void ComputeLetterbox(double areaW, double areaH, int videoW, int videoH,
         out double rectW, out double rectH)
     {
@@ -483,6 +613,7 @@ public partial class MainWindow : Window
             case "PrevFile":      _vm.PlayPrevious(); break;
             case "ToggleChapter": _vm.ToggleChapterAtCurrentPosition(); break;
             case "Fullscreen":    ToggleFullscreen(); break;
+            case "ResetVideoZoom": EndVideoDrag(); _videoViewport=VideoViewport.Fit; ApplyVideoViewport(); break;
             case "Open":          OpenFileDialog(); break;
             case "ShowShortcuts": GetShortcuts().Show(); break;
             case "ShowMixer":     GetMixer().Show(); break;
@@ -503,6 +634,7 @@ public partial class MainWindow : Window
 
     private void ToggleFullscreen()
     {
+        EndVideoDrag();
         if (WindowStyle != WindowStyle.None)
         {
             _prevWindowState = WindowState;
@@ -633,6 +765,7 @@ public partial class MainWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        EndVideoDrag();
         CompositionTarget.Rendering -= OnRendering;
         _overlay?.Close();
         _presenter?.Dispose();

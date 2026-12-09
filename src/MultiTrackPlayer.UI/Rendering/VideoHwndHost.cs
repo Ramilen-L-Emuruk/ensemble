@@ -1,8 +1,11 @@
 using System.Runtime.InteropServices;
 using System.Windows.Interop;
+using System.Windows;
 using MultiTrackPlayer.Engine.Diagnostics;
 
 namespace MultiTrackPlayer.UI.Rendering;
+
+internal enum VideoPointerKind { Down, Up, Move, DoubleClick, Wheel, Cancel }
 
 /// <summary>
 /// 映像専用の Win32 子ウィンドウを WPF に埋め込む <see cref="HwndHost"/>。この子 HWND に D3D11 スワップチェーンを
@@ -67,6 +70,8 @@ public sealed class VideoHwndHost : HwndHost
     private static WndProcDelegate? _wndProcHolder;
 
     private IntPtr _hwnd;
+    private bool _pointerCaptured;
+    internal event Func<VideoPointerKind,Point,int,bool>? PointerInput;
 
     /// <summary>子ウィンドウのハンドル。スワップチェーン生成に使う。生成前は <see cref="IntPtr.Zero"/>。</summary>
     public IntPtr Hwnd => _hwnd;
@@ -83,6 +88,7 @@ public sealed class VideoHwndHost : HwndHost
 
     protected override void DestroyWindowCore(HandleRef hwnd)
     {
+        ReleasePointerCapture();
         if (_hwnd != IntPtr.Zero)
         {
             DestroyWindow(_hwnd);
@@ -113,7 +119,7 @@ public sealed class VideoHwndHost : HwndHost
                 var wc = new WNDCLASSEX
                 {
                     cbSize = (uint)Marshal.SizeOf<WNDCLASSEX>(),
-                    style = 0,
+                    style = 0x0008, // CS_DBLCLKS
                     lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_wndProcHolder),
                     hInstance = GetModuleHandle(null),
                     lpszClassName = classNamePtr,
@@ -137,4 +143,63 @@ public sealed class VideoHwndHost : HwndHost
 
     private static IntPtr StaticWndProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam)
         => DefWindowProc(hwnd, msg, wParam, lParam);
+
+    internal void ReleasePointerCapture()
+    {
+        _pointerCaptured=false;
+        if(_hwnd!=IntPtr.Zero && GetCapture()==_hwnd) ReleaseCapture();
+    }
+
+    protected override IntPtr WndProc(IntPtr hwnd,int msg,IntPtr wParam,IntPtr lParam,ref bool handled)
+    {
+        try
+        {
+            GetCursorPos(out var position);
+            var point=new Point(position.X,position.Y);
+            switch(msg)
+            {
+                case 0x0201: // WM_LBUTTONDOWN
+                    if(PointerInput?.Invoke(VideoPointerKind.Down,point,0)==true)
+                    { SetCapture(hwnd); _pointerCaptured=GetCapture()==hwnd; }
+                    handled=true;
+                    break;
+                case 0x0202: // WM_LBUTTONUP
+                    PointerInput?.Invoke(VideoPointerKind.Up,point,0);
+                    if(_pointerCaptured && GetCapture()==hwnd) ReleaseCapture();
+                    _pointerCaptured=false; handled=true;
+                    break;
+                case 0x0203: // WM_LBUTTONDBLCLK
+                    PointerInput?.Invoke(VideoPointerKind.DoubleClick,point,0);
+                    handled=true;
+                    break;
+                case 0x0200 when _pointerCaptured: // WM_MOUSEMOVE
+                    PointerInput?.Invoke(VideoPointerKind.Move,point,0);
+                    handled=true;
+                    break;
+                case 0x020A: // WM_MOUSEWHEEL
+                    handled=PointerInput?.Invoke(VideoPointerKind.Wheel,point,(short)(wParam.ToInt64()>>16))==true;
+                    break;
+                case 0x0215: // WM_CAPTURECHANGED
+                case 0x001F: // WM_CANCELMODE
+                    ReleasePointerCapture();
+                    PointerInput?.Invoke(VideoPointerKind.Cancel,point,0);
+                    break;
+            }
+        }
+        catch(Exception ex) { DiagnosticLog.WriteFatal("videoHost",$"映像のマウス操作に失敗: {ex}"); handled=true; }
+        return handled ? IntPtr.Zero : base.WndProc(hwnd,msg,wParam,lParam,ref handled);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct CursorPoint { public int X,Y; }
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetCursorPos(out CursorPoint point);
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetCapture(IntPtr hwnd);
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetCapture();
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ReleaseCapture();
 }

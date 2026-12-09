@@ -110,6 +110,8 @@ public unsafe class MediaEngine : IMediaEngine
     // 稼働中は UI の CompositionTarget.Rendering プルを使わず、専用スレッドが vsync（waitable）ごとに提示する。
     private IntPtr _videoOutputHwnd;
     private SwapChainVideoPresenter? _swapPresenter;
+    private VideoViewport _videoViewport = VideoViewport.Fit;
+    public void SetVideoViewport(VideoViewport viewport) => Volatile.Write(ref _videoViewport,viewport);
     private Thread? _voutThreadHandle;
     private volatile bool _voutRunning;
     // vout スレッドの世代。_voutRunning はインスタンス共有の単一フィールドなので、停止待ちが
@@ -1896,7 +1898,7 @@ public unsafe class MediaEngine : IMediaEngine
                 long renderStart = Stopwatch.GetTimestamp();
                 if (currentSlot >= 0)
                 {
-                    presenter.Render(ring, currentSlot);
+                    presenter.Render(ring, currentSlot,Volatile.Read(ref _videoViewport));
                 }
                 else
                 {

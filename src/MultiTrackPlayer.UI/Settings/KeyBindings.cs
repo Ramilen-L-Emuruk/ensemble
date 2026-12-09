@@ -14,6 +14,8 @@ public class KeyBindings
 
     private static Dictionary<string, string> DefaultBindings() => new()
     {
+        ["Ctrl+D0"]      = "ResetVideoZoom",
+        ["Ctrl+NumPad0"] = "ResetVideoZoom",
         ["Space"]        = "PlayPause",
         // サブウィンドウ表示中に Space を押すとフォーカス中のボタンが押されてしまい
         // 再生/一時停止に届かないことがあるため、ボタンのアクセスキーと衝突しにくい S にも割り当てる

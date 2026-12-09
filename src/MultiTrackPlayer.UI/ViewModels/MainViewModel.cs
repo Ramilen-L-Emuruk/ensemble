@@ -6,6 +6,7 @@ using CommunityToolkit.Mvvm.Input;
 using MultiTrackPlayer.Core.Enums;
 using MultiTrackPlayer.Core.Models;
 using MultiTrackPlayer.Engine;
+using MultiTrackPlayer.Engine.Audio;
 using MultiTrackPlayer.Engine.Diagnostics;
 using MultiTrackPlayer.Engine.Thumbnails;
 using MultiTrackPlayer.UI.Diagnostics;
@@ -54,9 +55,13 @@ public partial class MainViewModel : ObservableObject, IDisposable
     // ファイルを開くたびに進む世代番号。EOF 検出から UI スレッドでの処理までに
     // ユーザーが手動でファイルを切り替えた場合に、古い継続を無効化するために使う
     private int _sessionGeneration;
+    private VideoAudioSettingsPersistence? _videoAudioSettings;
+    private bool _applyingTrackAudioSettings;
+    private readonly DispatcherTimer _audioSettingsTimer = new() { Interval = TimeSpan.FromMilliseconds(300) };
 
     public MainViewModel()
     {
+        _audioSettingsTimer.Tick += (_, _) => { _audioSettingsTimer.Stop(); FlushVideoAudioSettings(); };
         _osdTimer.Tick += (_, _) => { _osdTimer.Stop(); OsdText = string.Empty; };
         _titleNoticeTimer.Tick += (_, _) => { _titleNoticeTimer.Stop(); IsTitleNoticeVisible = false; };
         Engine.PositionChanged += (_, pos) =>
@@ -291,8 +296,18 @@ public partial class MainViewModel : ObservableObject, IDisposable
         return true;
     }
 
-    private void OnAudioTrackMuteOrSoloChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    private void OnAudioTrackSettingsChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
+        if (_applyingTrackAudioSettings) return;
+        if(sender is AudioTrackViewModel track && _videoAudioSettings != null)
+        {
+            if(e.PropertyName == nameof(AudioTrackViewModel.Volume)) _videoAudioSettings.Session.SetVolume(track.TrackNumber,track.Volume);
+            else if(e.PropertyName == nameof(AudioTrackViewModel.IsMuted)) _videoAudioSettings.Session.SetMute(track.TrackNumber,track.IsMuted);
+            if(e.PropertyName == nameof(AudioTrackViewModel.Volume) || e.PropertyName == nameof(AudioTrackViewModel.IsMuted))
+            {
+                _audioSettingsTimer.Stop(); _audioSettingsTimer.Start();
+            }
+        }
         if (e.PropertyName != nameof(AudioTrackViewModel.IsMuted) && e.PropertyName != nameof(AudioTrackViewModel.IsSolo))
             return;
         UpdateSoloMuting();
@@ -444,6 +459,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     /// </summary>
     private void ResetMediaState()
     {
+        EndVideoAudioSettings();
         Thumbnails.Cancel();
         _titleNoticeTimer.Stop();
         IsTitleNoticeVisible = false;
@@ -541,6 +557,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     private void OpenFileCore(string path)
     {
+        EndVideoAudioSettings();
         _sessionGeneration++;
         Engine.Open(path);
         var info = Engine.CurrentMedia!;
@@ -568,10 +585,20 @@ public partial class MainViewModel : ObservableObject, IDisposable
             trackVm.IsMuted = hasSavedDefault
                 ? mutedTracks!.Contains(trackVm.TrackNumber)
                 : trackVm.TrackNumber != 1;
-            trackVm.PropertyChanged += OnAudioTrackMuteOrSoloChanged;
+            trackVm.PropertyChanged += OnAudioTrackSettingsChanged;
             AudioTracks.Add(trackVm);
         }
         UpdateSoloMuting();
+
+        try
+        {
+            var audioSettings=new VideoAudioSettingsPersistence(path,info.AudioTracks.Select(t=>t.TrackNumber),
+                hasSavedDefault ? mutedTracks : null);
+            _videoAudioSettings=audioSettings;
+            ApplyVideoAudioSettings(audioSettings);
+            _ = RestoreVideoAudioSettingsAsync(audioSettings);
+        }
+        catch(Exception ex) { ReportAudioSettingsFailure(ex); }
 
         RefreshChapters();
         Engine.Play();
@@ -579,6 +606,63 @@ public partial class MainViewModel : ObservableObject, IDisposable
         IsTitleNoticeVisible = true;
         _titleNoticeTimer.Start();
         _ = Engine.ResolveChapterIdentityAsync();
+    }
+
+    private async Task RestoreVideoAudioSettingsAsync(VideoAudioSettingsPersistence settings)
+    {
+        try
+        {
+            await settings.ResolveAsync();
+        }
+        catch(OperationCanceledException) when(settings.IsClosed) { }
+        catch(Exception ex)
+        {
+            DiagnosticLog.WriteFatal("audioSettings",$"動画別音声設定の識別・復元に失敗: {ex}");
+            if(!_isDisposed && ReferenceEquals(_videoAudioSettings,settings)) ShowOsd("動画の音声設定を保存・復元できませんでした");
+        }
+        finally
+        {
+            // 保存だけが失敗しても、読めた設定と利用者の操作は再生側へ反映する。
+            if(!_isDisposed && ReferenceEquals(_videoAudioSettings,settings)) ApplyVideoAudioSettings(settings);
+        }
+    }
+
+    private void ApplyVideoAudioSettings(VideoAudioSettingsPersistence settings)
+    {
+        _applyingTrackAudioSettings=true;
+        try
+        {
+            var saved=settings.Session.Snapshot();
+            foreach(var track in AudioTracks)
+                if(saved.TryGetValue(track.TrackNumber,out var value))
+                {
+                    track.Volume=value.VolumePercent;
+                    track.IsMuted=value.IsMuted;
+                }
+            UpdateSoloMuting();
+        }
+        finally { _applyingTrackAudioSettings=false; }
+    }
+
+    private void FlushVideoAudioSettings()
+    {
+        try { _videoAudioSettings?.Flush(); }
+        catch(Exception ex) { ReportAudioSettingsFailure(ex); }
+    }
+
+    private void EndVideoAudioSettings()
+    {
+        _audioSettingsTimer.Stop();
+        FlushVideoAudioSettings();
+        _videoAudioSettings?.EndSession();
+        _videoAudioSettings=null;
+        foreach(var track in AudioTracks) track.PropertyChanged-=OnAudioTrackSettingsChanged;
+    }
+
+    private void ReportAudioSettingsFailure(Exception ex)
+    {
+        DiagnosticLog.WriteFatal("audioSettings",$"動画別音声設定の保存・読込に失敗: {ex}");
+        ShowOsd("動画の音声設定を保存・読込できませんでした");
     }
 
     /// <summary>シークバーのマーカーを作る。算出（比率・範囲の丸め）は
@@ -773,6 +857,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     public void Dispose()
     {
         if (_isDisposed) return;
+        EndVideoAudioSettings();
         _isDisposed = true;
         // 破棄後にティックが後追いで発生し、閉じたウィンドウのバインド先を触るのを防ぐ
         _osdTimer.Stop();
