@@ -78,6 +78,13 @@ public partial class AirspaceOverlayWindow : Window
 
     private readonly SeekBarChapterSync _chapterSync;
 
+    internal bool IsTransportPoint(Point point)
+    {
+        if(!FullscreenOverlay.IsVisible) return false;
+        Point origin=FullscreenOverlay.TranslatePoint(new Point(),this);
+        return new Rect(origin,FullscreenOverlay.RenderSize).Contains(point);
+    }
+
     /// <summary>キー入力のフックを張った先。解除するために保持する。</summary>
     private HwndSource? _hwndSource;
 

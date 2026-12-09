@@ -23,6 +23,7 @@ public partial class ShortcutsWindow : Window
         ["VolumeDown"]    = "音量を下げる",
         ["Mute"]          = "ミュート切替",
         ["Fullscreen"]    = "フルスクリーン切替",
+        ["ResetVideoZoom"] = "映像の拡大と位置をリセット",
         ["Open"]          = "ファイルを開く",
         ["SpeedUp"]       = "再生速度を上げる",
         ["SpeedDown"]     = "再生速度を下げる",
@@ -40,6 +41,8 @@ public partial class ShortcutsWindow : Window
 
     private static readonly Dictionary<string, string> KeyDisplayNames = new()
     {
+        ["D0"]               = "0",
+        ["NumPad0"]          = "テンキー0",
         ["OemPeriod"]        = ".",
         ["OemComma"]         = ",",
         ["OemOpenBrackets"]  = "[",

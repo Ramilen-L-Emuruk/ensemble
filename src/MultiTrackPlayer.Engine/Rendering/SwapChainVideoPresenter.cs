@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using MultiTrackPlayer.Engine.Diagnostics;
 using MultiTrackPlayer.Engine.Video;
+using MultiTrackPlayer.Core.Models;
 using Vortice.Direct3D11;
 using Vortice.DXGI;
 using Vortice.Mathematics;
@@ -63,6 +64,7 @@ public sealed class SwapChainVideoPresenter : IDisposable
     private readonly Dictionary<int, (long Version, ID3D11Texture2D Texture)> _sharedTextures = new();
     private long _lastWaitTimeoutLogTicks;
     private bool _readNeedsSignal;
+    private GpuVideoViewportRenderer? _viewportRenderer;
     private bool _hdrOutput;
     private bool _displayHdr;
     private long _lastDisplayCheck;
@@ -191,8 +193,8 @@ public sealed class SwapChainVideoPresenter : IDisposable
         return FrameWaitOutcome.Failed;
     }
 
-    /// <summary>リングのスロットテクスチャ（BGRA・映像サイズ）をバックバッファへコピーする。</summary>
-    public void Render(GpuVideoFrameRing ring, int slotIndex)
+    /// <summary>共有映像（SDR BGRA / HDR10 RGB10）を提示する。拡大時は指定範囲をGPUで切り出す。</summary>
+    public void Render(GpuVideoFrameRing ring, int slotIndex, VideoViewport? viewport = null)
     {
         long now=Environment.TickCount64;
         if (now-_lastDisplayCheck>=1000)
@@ -236,7 +238,12 @@ public sealed class SwapChainVideoPresenter : IDisposable
         using ID3D11Texture2D backBuffer = _swapChain.GetBuffer<ID3D11Texture2D>(0);
         _fenceContext!.Wait(_writeFence!, ring.GetWriteValue(slotIndex));
         _readNeedsSignal = true;
-        _context.CopyResource(backBuffer, cached.Texture);
+        if(viewport == null || viewport.Zoom == 1) _context.CopyResource(backBuffer, cached.Texture);
+        else
+        {
+            _viewportRenderer ??= new GpuVideoViewportRenderer(_device,_context);
+            _viewportRenderer.Render(cached.Texture,GetOrCreateClearView(backBuffer),(uint)_width,(uint)_height,viewport);
+        }
         // GPUが読み終わる前にリースを返して、デコード側の上書きを許さない。
         ring.SetReadValue(slotIndex, _readFence!.Signal());
         _readNeedsSignal = false;
@@ -436,6 +443,7 @@ public sealed class SwapChainVideoPresenter : IDisposable
 
     public void Dispose()
     {
+        _viewportRenderer?.Dispose(); _viewportRenderer=null;
         _outputFactory?.Dispose(); _outputFactory=null;
         DisposeClearViews();
         foreach (var entry in _sharedTextures.Values) entry.Texture.Dispose();

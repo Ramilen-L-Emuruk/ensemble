@@ -1,5 +1,3 @@
-using System.Runtime.InteropServices;
-using System.Text;
 using Vortice.Direct3D;
 using Vortice.Direct3D11;
 
@@ -19,8 +17,8 @@ internal sealed unsafe class HdrGpuToneMapper : IDisposable
         _device=device; _context=context;
         try
         {
-            _vertex=device.CreateVertexShader(Compile("vs", "vs_5_0"));
-            _pixel=device.CreatePixelShader(Compile("ps", "ps_5_0"));
+            _vertex=device.CreateVertexShader(GpuShaderCompiler.Compile(Shader,"vs", "vs_5_0"));
+            _pixel=device.CreatePixelShader(GpuShaderCompiler.Compile(Shader,"ps", "ps_5_0"));
             _rasterizer=device.CreateRasterizerState(new RasterizerDescription { FillMode=FillMode.Solid, CullMode=CullMode.None, DepthClipEnable=true });
         }
         catch { Dispose(); throw; }
@@ -48,27 +46,6 @@ internal sealed unsafe class HdrGpuToneMapper : IDisposable
             _context.OMSetRenderTargets((ID3D11RenderTargetView)null!);
         }
     }
-
-    private static byte[] Compile(string entry, string target)
-    {
-        byte[] source=Encoding.UTF8.GetBytes(Shader);
-        int hr=D3DCompile(source,(nuint)source.Length,null,IntPtr.Zero,IntPtr.Zero,entry,target,0x8000,0,out var code,out var errors);
-        try
-        {
-            if (hr < 0)
-                throw new InvalidOperationException("HDRシェーダーのコンパイル失敗: " + (errors == IntPtr.Zero ? hr.ToString("X") : Marshal.PtrToStringAnsi(GetPointer(errors))));
-            byte[] bytes=new byte[checked((int)GetSize(code))];
-            Marshal.Copy(GetPointer(code),bytes,0,bytes.Length);
-            return bytes;
-        }
-        finally { if(code!=IntPtr.Zero) Marshal.Release(code); if(errors!=IntPtr.Zero) Marshal.Release(errors); }
-    }
-
-    private static IntPtr GetPointer(IntPtr blob) => ((delegate* unmanaged[Stdcall]<IntPtr,IntPtr>)(*(IntPtr**)blob)[3])(blob);
-    private static nuint GetSize(IntPtr blob) => ((delegate* unmanaged[Stdcall]<IntPtr,nuint>)(*(IntPtr**)blob)[4])(blob);
-    [DllImport("d3dcompiler_47.dll", CharSet=CharSet.Ansi, ExactSpelling=true)]
-    private static extern int D3DCompile(byte[] source,nuint length,string? name,IntPtr defines,IntPtr include,
-        string entry,string target,uint flags,uint effectFlags,out IntPtr code,out IntPtr errors);
 
     private const string Shader = """
         Texture2D<float4> image : register(t0);
