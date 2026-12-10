@@ -12,8 +12,8 @@
     <!-- RootGrid に背景は敷かない。敷くとフルスクリーン中にウィンドウ全面が入力を受けるようになり、
          このウィンドウはアクティブ化しないため、アプリを前面に戻すクリックまで吸ってしまう。 -->
     <Grid x:Name="RootGrid">
-        <!-- 映像HWNDの上に、タイトルと操作OSDを別段で表示する。文字・背景の見た目は共通。
-             タイトルはファイル切替直後、またはフルスクリーンのシークバー表示中に見せる。 -->
+        <!-- 映像HWNDの上に、タイトル・現在チャプター・操作OSDを別段で表示する。見た目は共通。
+             タイトルとチャプターはファイル切替直後、または全画面のシークバー表示中に見せる。 -->
         <StackPanel HorizontalAlignment="Left" VerticalAlignment="Top" Margin="16,16,0,0" IsHitTestVisible="False">
             <Border x:Name="TitleOverlay" HorizontalAlignment="Left"
                     Background="#B0000000" CornerRadius="4" Padding="14,6">
@@ -38,6 +38,20 @@
                     </Style>
                 </Border.Style>
                 <TextBlock Text="{Binding MediaTitle}" Foreground="White" FontSize="16"/>
+            </Border>
+            <Border x:Name="ChapterOverlay" HorizontalAlignment="Left" Margin="0,6,0,0"
+                    Background="#B0000000" CornerRadius="4" Padding="14,6">
+                <Border.Style>
+                    <Style TargetType="Border">
+                        <Setter Property="Visibility" Value="{Binding Visibility, ElementName=TitleOverlay}"/>
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding CurrentChapterTitle}" Value="">
+                                <Setter Property="Visibility" Value="Collapsed"/>
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </Border.Style>
+                <TextBlock Text="{Binding CurrentChapterTitle}" Foreground="White" FontSize="16"/>
             </Border>
             <Border HorizontalAlignment="Left" Background="#B0000000" CornerRadius="4" Padding="14,6"
                     Visibility="{Binding OsdText, Converter={StaticResource EmptyStringToVis}}">

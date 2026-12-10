@@ -42,6 +42,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [ObservableProperty] private bool _isMasterMuted;
     [ObservableProperty] private string _osdText = string.Empty;
     [ObservableProperty] private bool _isTitleNoticeVisible;
+    [ObservableProperty] private string _currentChapterTitle = string.Empty;
 
     private readonly DispatcherTimer _osdTimer = new() { Interval = TimeSpan.FromSeconds(1.2) };
     private readonly DispatcherTimer _titleNoticeTimer = new() { Interval = TimeSpan.FromSeconds(1.2) };
@@ -49,6 +50,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     // ViewModel は UI スレッドで作られるので、ここで掴む Dispatcher が UI スレッドのもの
     private readonly UiResponsivenessProbe _uiResponsivenessProbe = new(Dispatcher.CurrentDispatcher);
     private int _currentChapterIndex = -1;
+    private IReadOnlyList<ChapterInfo> _chapterTimeline = Array.Empty<ChapterInfo>();
     // Dispose 後に Dispatcher へ積み残された継続（連続再生の次ファイル送り等）が
     // 破棄済みの Engine を触らないようにするためのガード
     private bool _isDisposed;
@@ -66,10 +68,24 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _titleNoticeTimer.Tick += (_, _) => { _titleNoticeTimer.Stop(); IsTitleNoticeVisible = false; };
         Engine.PositionChanged += (_, pos) =>
         {
-            Position = pos;
-            if (Duration > TimeSpan.Zero)
-                PositionRatio = pos.TotalSeconds / Duration.TotalSeconds;
-            UpdateCurrentChapterHighlight(pos);
+            // 状態タイマーからの通知もUIへ揃え、切替前に積まれた位置は捨てる。
+            int generation = Volatile.Read(ref _sessionGeneration);
+            var media = Engine.CurrentMedia;
+            bool onUiThread = Application.Current.Dispatcher.CheckAccess();
+            void Apply()
+            {
+                if (_isDisposed || generation != _sessionGeneration || media == null || !ReferenceEquals(media, CurrentMedia)) return;
+                // キュー待ちの間に停止・シークした場合、古い位置を画面へ戻さない。
+                TimeSpan current = onUiThread ? pos : Engine.Position;
+                if (!onUiThread && Engine.State == PlaybackState.Stopped && Duration > TimeSpan.Zero && current > Duration)
+                    current = Duration;
+                Position = current;
+                if (Duration > TimeSpan.Zero)
+                    PositionRatio = current.TotalSeconds / Duration.TotalSeconds;
+                UpdateCurrentChapterHighlight(current);
+            }
+            if (onUiThread) Apply();
+            else Application.Current.Dispatcher.BeginInvoke(Apply);
         };
         // 再生状態はエンジンが唯一の情報源。ここで受けて表示用プロパティへ反映するだけにし、
         // ViewModel 側から直接書き換えないことで「表示は再生中なのに実際は止まっている」類の
@@ -470,6 +486,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
         ThumbnailSheet = null;
         AudioTracks.Clear();
         Chapters.Clear();
+        _chapterTimeline = Array.Empty<ChapterInfo>();
+        _currentChapterIndex = -1;
+        CurrentChapterTitle = string.Empty;
         // PositionRatio は表示専用（値の変更からシークは起こらない）。
         // ここを省くとシークバーのつまみだけ前のファイルの位置に残る
         PositionRatio = 0.0;
@@ -672,11 +691,13 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     public void RefreshChapters()
     {
+        _chapterTimeline = Engine.GetChapters().ToArray();
         Chapters.Clear();
-        foreach (var ch in Engine.GetChapters())
+        foreach (var ch in _chapterTimeline)
             Chapters.Add(new ChapterViewModel(ch));
         _currentChapterIndex = -1;
-        UpdateCurrentChapterHighlight(Position);
+        // ファイル切替直後は表示用Positionに前動画の位置が残りうるため、エンジンの現位置を使う。
+        UpdateCurrentChapterHighlight(Engine.Position);
     }
 
     /// <summary>
@@ -685,12 +706,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
     /// </summary>
     private void UpdateCurrentChapterHighlight(TimeSpan position)
     {
-        int idx = -1;
-        for (int i = 0; i < Chapters.Count; i++)
-        {
-            if (Chapters[i].Chapter.StartTime <= position) idx = i;
-            else break;
-        }
+        var chapter = ChapterPlaybackState.Resolve(_chapterTimeline, position);
+        CurrentChapterTitle = chapter.Title;
+        int idx = chapter.Index;
         if (idx == _currentChapterIndex) return;
         if (_currentChapterIndex >= 0 && _currentChapterIndex < Chapters.Count)
             Chapters[_currentChapterIndex].IsCurrent = false;
@@ -734,6 +752,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         if (!InvokeEngine("停止", Engine.Stop)) return;
         Position = TimeSpan.Zero;
+        UpdateCurrentChapterHighlight(Position);
         // つまみも一緒に戻す。ここを省くと時間表示だけ 0 になり、つまみは停止した位置に
         // 取り残される（次の再生は先頭から始まるので、つまみの位置は嘘になる）。
         // RestorePositionRatio ではなく 0 を直接入れるのは、停止後の行き先が「現在位置」ではなく
