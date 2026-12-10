@@ -16,10 +16,12 @@
                 <!--
                     既定の ListBoxItem テーマスタイルは選択時に背景を独自に塗り替えてしまい、
                     Style.Triggers で設定した IsCurrent の背景色が選択中は隠れてしまう。
-                    そのため Background は IsCurrent 専任、選択状態は枠線で表現するよう分離する。
+                    再生中は青背景と白文字、通常行のホバーは灰背景と白文字にする。
+                    再生中の色はホバーより優先し、選択状態は枠線で表現する。
                 -->
                 <Style TargetType="ListBoxItem">
                     <Setter Property="Padding" Value="2"/>
+                    <Setter Property="Foreground" Value="{DynamicResource {x:Static SystemColors.WindowTextBrushKey}}"/>
                     <Setter Property="Template">
                         <Setter.Value>
                             <ControlTemplate TargetType="ListBoxItem">
@@ -27,15 +29,17 @@
                                         BorderThickness="1" BorderBrush="Transparent"
                                         Padding="{TemplateBinding Padding}"
                                         SnapsToDevicePixels="True">
-                                    <ContentPresenter/>
+                                    <ContentPresenter TextElement.Foreground="{TemplateBinding Foreground}"/>
                                 </Border>
                                 <ControlTemplate.Triggers>
-                                    <DataTrigger Binding="{Binding IsCurrent}" Value="True">
-                                        <Setter TargetName="Bd" Property="Background" Value="#FF2D4A63"/>
-                                    </DataTrigger>
                                     <Trigger Property="IsMouseOver" Value="True">
                                         <Setter TargetName="Bd" Property="Background" Value="#FF3A3A3A"/>
+                                        <Setter Property="Foreground" Value="White"/>
                                     </Trigger>
+                                    <DataTrigger Binding="{Binding IsCurrent}" Value="True">
+                                        <Setter TargetName="Bd" Property="Background" Value="#FF2D4A63"/>
+                                        <Setter Property="Foreground" Value="White"/>
+                                    </DataTrigger>
                                     <Trigger Property="IsSelected" Value="True">
                                         <Setter TargetName="Bd" Property="BorderBrush" Value="#FF64B5F6"/>
                                     </Trigger>
@@ -85,6 +89,7 @@
                                 </TextBlock.Style>
                             </TextBlock>
                             <TextBox Text="{Binding Title, Mode=OneWay}"
+                                     Foreground="{DynamicResource {x:Static SystemColors.WindowTextBrushKey}}"
                                      KeyDown="TitleEditBox_KeyDown"
                                      LostFocus="TitleEditBox_LostFocus"
                                      IsVisibleChanged="TitleEditBox_IsVisibleChanged">
@@ -102,6 +107,7 @@
                         </Grid>
 
                         <Button Grid.Column="3" Content="削除" FontSize="10" Padding="4,2"
+                                Foreground="{DynamicResource {x:Static SystemColors.ControlTextBrushKey}}"
                                 Visibility="{Binding IsUserDefined, Converter={StaticResource BoolToVis}}"
                                 Click="Delete_Click" Tag="{Binding}"/>
                     </Grid>
