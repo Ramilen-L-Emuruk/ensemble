@@ -1,250 +1,182 @@
 using System.Diagnostics;
-using System.IO;
-using System.Linq;
 
 namespace MultiTrackPlayer.Engine.Diagnostics;
 
 /// <summary>
-/// デバッグモード時のみ有効になる軽量診断ログ。%APPDATA%\MultiTrackPlayer\logs\session-*.log に書き出す。
-/// シーク・フラッシュ・クロック錨・ミュート等の「イベント」だけを記録する（サンプル/フレーム単位では書かない）。
-/// 起動のたびにファイルが増え続けないよう、直近 <see cref="MaxLogFileCount"/> 件を超える古いログは自動削除する。
-/// 致命的例外だけは <see cref="WriteFatal"/> でデバッグモードの設定に関わらず記録する。
+/// セッション診断ログと、設定に関係なく記録する異常ログ。
+/// 呼出元では有界キューへの投入だけを行い、専用スレッドがファイルを操作する。
 /// </summary>
 public static class DiagnosticLog
 {
     private const int MaxLogFileCount = 10;
     private const string FileNamePattern = "session-*.log";
     private const string FatalFileName = "fatal.log";
-    // fatal ログは無効時でも追記するため、放置すると際限なく育つ。この大きさを超えたら作り直す
-    private const long MaxFatalFileBytes = 1 * 1024 * 1024;
+    private const long MaxFatalFileBytes = 1024 * 1024;
+    private const string FatalFileMutexName = @"Local\MultiTrackPlayer_FatalLog";
+    private static readonly TimeSpan FatalFileLockTimeout = TimeSpan.FromMilliseconds(500);
+    private static readonly TimeSpan FatalFileRetryDelay = TimeSpan.FromMilliseconds(50);
+    private static readonly object Gate = new();
+    private static readonly HashSet<Session> Sessions = new();
+    private static Session? _current;
+    private static readonly DiagnosticLogQueue<Entry> Queue = new(Consume, RetireSessions);
 
-    private static readonly object Lock = new();
-    private static StreamWriter? _writer;
-
-    /// <summary>ログの既定の出力先。<see cref="WriteFatal"/> のフォールバック先も兼ねる。</summary>
     public static string DefaultDirectory { get; } =
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                     "MultiTrackPlayer", "logs");
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MultiTrackPlayer", "logs");
 
-    public static bool Enabled { get; private set; }
+    static DiagnosticLog()
+    {
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => { Disable(); Flush(TimeSpan.FromMilliseconds(500)); };
+    }
+
+    public static bool Enabled { get { lock (Gate) return _current != null; } }
+
+    // WriterとFailedは専用スレッドのみが操作する。PendingとCurrentはGateで守る。
+    private sealed class Session(string directory)
+    {
+        internal readonly string DirectoryPath = directory;
+        internal readonly string FileName = $"session-{DateTime.Now:yyyyMMdd-HHmmss-fff}-{Guid.NewGuid():N}.log";
+        internal StreamWriter? Writer;
+        internal bool Failed;
+        internal int Pending;
+    }
+    private sealed record Entry(Session? Session, string Line, bool Fatal, bool Internal = false);
 
     public static void Enable(string directory)
     {
-        lock (Lock)
+        lock (Gate)
         {
-            if (_writer != null) return;
-            try
-            {
-                Directory.CreateDirectory(directory);
-                DeleteOldLogs(directory);
-                string path = Path.Combine(directory, $"session-{DateTime.Now:yyyyMMdd-HHmmss}.log");
-                // FileShare.Read: アプリ実行中でも外部からログを閲覧できるようにする
-                var stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read);
-                // AutoFlush=true はロック保持中にディスク I/O を行うことを意味するが、
-                // バッファリングするとクラッシュ直前の数行（＝最も知りたい部分）が失われるため
-                // 診断ログの目的と衝突する。ここでは確実に残ることを優先する
-                _writer = new StreamWriter(stream) { AutoFlush = true };
-                Enabled = true;
-                Write("log", "診断ログ開始");
-            }
-            catch
-            {
-                // ログが書けない環境でも再生機能は止めない
-                _writer = null;
-                Enabled = false;
-            }
-        }
-    }
-
-    // ファイル名が session-yyyyMMdd-HHmmss.log 形式のため、文字列昇順ソート = 時系列昇順ソートになる。
-    private static void DeleteOldLogs(string directory)
-    {
-        try
-        {
-            var files = Directory.GetFiles(directory, FileNamePattern).OrderBy(f => f).ToList();
-            int deleteCount = files.Count - (MaxLogFileCount - 1);
-            for (int i = 0; i < deleteCount; i++)
-            {
-                try { File.Delete(files[i]); }
-                catch { /* 使用中などで削除できなくても継続する */ }
-            }
-        }
-        catch
-        {
-            // 一覧取得に失敗しても新規ログの書き込みは継続する
+            if (_current != null) return;
+            var session = new Session(directory);
+            if (!Post(session, "log", "診断ログ開始", false)) return;
+            Sessions.Add(session);
+            _current = session;
         }
     }
 
     public static void Disable()
     {
-        lock (Lock)
+        lock (Gate)
         {
-            if (_writer == null) return;
-            Write("log", "診断ログ終了");
-            Enabled = false;
-            try { _writer.Dispose(); }
-            catch { /* 終了時の書き出し失敗でアプリを巻き添えにしない */ }
-            _writer = null;
+            if (_current == null) return;
+            Post(_current, "log", "診断ログ終了", false);
+            _current = null;
+            Queue.Wake();
         }
     }
+
+    /// <summary>終了・異常終了時のみ使用。I/O停止時は指定時間で諦める。</summary>
+    public static bool Flush(TimeSpan timeout) => Queue.Flush(timeout);
 
     public static void Write(string category, string message)
     {
-        if (!Enabled) return;
-        lock (Lock)
+        lock (Gate)
         {
-            // **同期経路の打刻はロック内で行う。** 外へ出すと、複数スレッドが同時に呼んだとき
-            // 「打刻した順」と「ファイルへ書いた順」が入れ替わる。委譲経路とは要求が逆で、
-            // あちらは書き込みがずっと後になるので積む時点で打刻する必要がある
-            WriteLineToSessionLog(FormatLine(category, message));
+            if (_current != null) Post(_current, category, message, false);
         }
     }
 
-    /// <summary>
-    /// 整形済みの 1 行をセッションログへ書く。<b>委譲経路（<see cref="WriteDeferred"/>）専用。</b>
-    /// 打刻は積んだ時点で済んでいるので、ここでは行わない。
-    /// </summary>
-    private static void WriteLine(string line)
-    {
-        lock (Lock)
-        {
-            WriteLineToSessionLog(line);
-        }
-    }
-
-    /// <summary>fatal.log への追記が複数プロセスで競合しないようにするための名前。</summary>
-    private const string FatalFileMutexName = @"Local\MultiTrackPlayer_FatalLog";
-    private static readonly TimeSpan FatalFileLockTimeout = TimeSpan.FromMilliseconds(500);
-    private static readonly TimeSpan FatalFileRetryDelay = TimeSpan.FromMilliseconds(50);
-
-    /// <summary>
-    /// 致命的例外など、失われると原因究明が不可能になる事象を記録する。
-    /// デバッグモードが無効でも記録する点が <see cref="Write"/> との違い。
-    /// セッションログが開いていればそちらへ、無ければ <see cref="DefaultDirectory"/> の fatal.log へ追記する。
-    /// </summary>
     public static void WriteFatal(string category, string message)
-        => WriteFatalLine(FormatLine(category, message));
-
-    /// <summary>整形済みの 1 行を、セッションログ → fatal.log の二段構えで書く。</summary>
-    private static void WriteFatalLine(string line)
     {
-        bool writtenToSession;
-        lock (Lock)
-        {
-            writtenToSession = WriteLineToSessionLog(line);
-        }
-        // セッションログ側の書き込みが失敗した場合も記録が消えないよう fatal.log へ回す。
-        // 「最も知りたい瞬間のログだけ失われる」のを避けるため、ここは必ず二段構えにする。
-        // プロセス間ミューテックスの待機を伴うので、Lock は必ず解放してから呼ぶ
-        // （デバッグモード無効時はこちらが既定経路になるため、Lock を握ったままだと
-        //   デバッグモード切替などが最大 500ms ブロックされる）
-        if (!writtenToSession) AppendToFatalFile(line);
+        lock (Gate) Post(_current, category, message, true);
     }
 
-    /// <summary>
-    /// <see cref="WriteFatal"/> をスレッドプールへ逃がして即座に戻る。
-    /// <b>クリティカルセクション内・高頻度に呼ばれる経路から記録する場合はこちらを使う。</b>
-    /// </summary>
-    /// <remarks>
-    /// <para>
-    /// <b>逃がす理由</b>: <see cref="WriteFatal"/> は既定運用（デバッグモード無効）だと
-    /// <c>fatal.log</c> 側が本経路になり、プロセス間ミューテックスの待ちとファイル I/O を伴う。
-    /// 音声レンダースレッド・vout スレッド・周期タイマーのコールバックから直接呼ぶと、
-    /// その待ちがそのまま音切れ・コマ落ち・UI の固まりになる。
-    /// <b>フリーズを調べる機能でフリーズを作ることになる。</b>
-    /// </para>
-    /// <para>
-    /// <b>代償</b>: 記録は最善努力になり、失われる窓が 3 つある——①直後に利用者がアプリを閉じる
-    /// ②異常と同時にプロセスが落ちる ③スレッドプールが飽和して実行が遅れる。
-    /// 呼び出し側が利用者へ同期に案内を出すなら、窓が開いても失われるのは診断ログだけ。
-    /// 記録しかしない経路では、窓が開けばその行はそのまま失われる。
-    /// </para>
-    /// <para>
-    /// <b>ファイル上の並び順は保証しないが、打刻は正しい。</b> 時刻は<b>積む時点</b>で採るので、
-    /// 行が入れ替わってもタイムスタンプで発生順に並べ直せる。
-    /// ここを怠るとワーカーの待ちが打刻に混ざり、混雑時——つまり調査したい状況——ほど
-    /// ずれが大きくなる。<b>行頭のスレッド ID も積んだスレッド</b>（＝事象が起きたスレッド）に
-    /// なる。ワーカーの ID が出ても読み手には何の手掛かりにもならないので、これも前倒しが正しい。
-    /// </para>
-    /// <para>
-    /// <b><c>catch</c> がある理由</b>: スレッドプールのワーカーで未処理例外が出るとプロセスが落ちる。
-    /// <see cref="WriteFatal"/> は現状すべての経路を自分で受け止めているが、
-    /// <b>診断ログの失敗が呼び出し元を巻き添えにする</b>のは代償が釣り合わない。
-    /// ここで握り潰しても失うものは無い——この経路は「記録すること自体」が仕事で、
-    /// 記録できないなら他に打つ手が無い。
-    /// </para>
-    /// </remarks>
-    public static void WriteFatalDeferred(string category, string message)
+    /// <summary>全経路が専用スレッドへ投入するため、従来の呼出元との互換エイリアス。</summary>
+    public static void WriteDeferred(string category, string message) => Write(category, message);
+    /// <inheritdoc cref="WriteDeferred"/>
+    public static void WriteFatalDeferred(string category, string message) => WriteFatal(category, message);
+
+    // Gate内で打刻と投入を揃える。ファイルI/Oや完了待ちは一切行わない。
+    private static bool Post(Session? session, string category, string message, bool fatal, bool internalNotice = false)
     {
-        // **時刻は積む時点で採る。** ワーカーで採るとスレッドプールの待ちがそのまま打刻に混ざり、
-        // 「行の前後関係はタイムスタンプで突き合わせる」という前提が崩れる。
-        // しかもずれが大きくなるのは混雑時——**調査したい状況でこそ効かなくなる**
-        string line = FormatLine(category, message);
-        ThreadPool.QueueUserWorkItem(_ =>
-        {
-            try { WriteFatalLine(line); }
-            // 呼び出し元を落とさないことが目的だが、**完全な無音にはしない**。
-            // WriteFatal は現状すべての失敗を自分で受け止めているので、ここへ来るのは
-            // あちらに無防備な経路が足された場合だけ。
-            // **Debug.WriteLine ではなく Trace.WriteLine。** あちらは [Conditional("DEBUG")] なので
-            // Release ビルドでは呼び出しごと IL から消え、配布する exe では旧実装と同じ完全な無音に戻る
-            //（このプロジェクトの Release は TRACE;RELEASE を定義する）。
-            // 残るのは OutputDebugString なのでファイルには出ない——デバッガ接続時か
-            // DebugView 等で見る用。それ以上のことはできない（記録が失敗している最中なので）
-            catch (Exception ex) { Trace.WriteLine($"[DiagnosticLog] WriteFatalDeferred が失敗: {ex}"); }
-        });
+        if (session != null) session.Pending++;
+        bool accepted = Queue.TryWrite(new(session, FormatLine(category, message), fatal, internalNotice), fatal);
+        if (!accepted && session != null) session.Pending--;
+        return accepted;
     }
 
-    /// <summary>
-    /// <see cref="Write"/> をスレッドプールへ逃がして即座に戻る。
-    /// <b>ロックを保持したまま診断ログを書く箇所はこちらを使う。</b>
-    /// </summary>
-    /// <remarks>
-    /// <see cref="Write"/> は有効時に <c>AutoFlush</c> つきの書き込みを行うため、
-    /// ロック内から呼ぶとそのロックを待つ他のスレッドまで巻き込んでディスク I/O ぶん止まる。
-    /// <b>デバッグモードを有効にした瞬間だけ現れる遅さ</b>になり、
-    /// まさに調査したい経路を調査行為が乱すことになる。
-    /// <para>
-    /// 無効時は<b>何も積まない</b>ので、既定運用の負荷はゼロ。
-    /// </para>
-    /// </remarks>
-    public static void WriteDeferred(string category, string message)
-    {
-        if (!Enabled) return;
-        // 打刻を前倒しする理由は WriteFatalDeferred の該当箇所を参照
-        string line = FormatLine(category, message);
-        ThreadPool.QueueUserWorkItem(_ =>
-        {
-            try { WriteLine(line); }
-            // Trace である理由は WriteFatalDeferred の該当箇所を参照
-            catch (Exception ex) { Trace.WriteLine($"[DiagnosticLog] WriteDeferred が失敗: {ex}"); }
-        });
-    }
+    private static string FormatLine(string category, string message) =>
+        $"{DateTime.Now:HH:mm:ss.fff} [T{Environment.CurrentManagedThreadId,2}] [{category}] {message}";
 
-    private static string FormatLine(string category, string message)
-        => $"{DateTime.Now:HH:mm:ss.fff} [T{Environment.CurrentManagedThreadId,2}] [{category}] {message}";
-
-    /// <returns>セッションログへ書けた場合 true。</returns>
-    private static bool WriteLineToSessionLog(string line)
+    private static void Consume(Entry entry)
     {
-        if (_writer == null) return false;
+        var timer = Stopwatch.StartNew();
+        string started = DateTime.Now.ToString("HH:mm:ss.fff");
         try
         {
-            _writer.WriteLine(line);
-            return true;
+            WriteEntry(entry.Session, entry.Line, entry.Fatal);
+            Queue.ReportDropped(dropped => PostNotice(entry.Session, "log-queue", $"混雑のためログを{dropped}件記録できなかった"));
+            // 通知自身の遅延から通知を作り続けない。
+            if (!entry.Internal && timer.ElapsedMilliseconds >= 250)
+                PostNotice(entry.Session, "log-io",
+                    $"ログI/Oが遅延 start={started} elapsedMs={timer.Elapsed.TotalMilliseconds:F1}（専用スレッド内）");
         }
-        catch
+        finally
         {
-            // ディスクフル・ハンドル異常等で書けなくなっても再生機能を巻き添えにしない。
-            // 以後の呼び出しで例外を繰り返さないよう、セッションログ自体を閉じる
-            Enabled = false;
-            try { _writer?.Dispose(); }
-            catch { /* 破棄にも失敗したら参照を捨てるだけにする */ }
-            _writer = null;
-            return false;
+            lock (Gate) { if (entry.Session != null) entry.Session.Pending--; }
         }
     }
 
+    private static bool PostNotice(Session? session, string category, string message)
+    {
+        lock (Gate) return Post(session, category, message, true, internalNotice: true);
+    }
+
+    private static void WriteEntry(Session? session, string line, bool fatal)
+    {
+        if (session != null && !session.Failed)
+        {
+            try
+            {
+                if (session.Writer == null)
+                {
+                    Directory.CreateDirectory(session.DirectoryPath);
+                    DeleteOldLogs(session.DirectoryPath);
+                    session.Writer = new StreamWriter(new FileStream(
+                        Path.Combine(session.DirectoryPath, session.FileName), FileMode.CreateNew, FileAccess.Write, FileShare.Read))
+                        { AutoFlush = true };
+                }
+                session.Writer.WriteLine(line);
+                return;
+            }
+            catch
+            {
+                session.Failed = true;
+                lock (Gate) { if (ReferenceEquals(_current, session)) _current = null; }
+                try { session.Writer?.Dispose(); } catch { }
+                session.Writer = null;
+            }
+        }
+        if (fatal) AppendToFatalFile(line);
+    }
+
+    private static void RetireSessions()
+    {
+        Session[] retired;
+        lock (Gate)
+        {
+            retired = Sessions.Where(s => !ReferenceEquals(s, _current) && s.Pending == 0).ToArray();
+            foreach (var session in retired) Sessions.Remove(session);
+        }
+        // DisposeにもI/Oがあり得るためGateの外、専用スレッド上でのみ行う。
+        foreach (var session in retired)
+        {
+            try { session.Writer?.Dispose(); } catch { }
+            session.Writer = null;
+        }
+    }
+
+    private static void DeleteOldLogs(string directory)
+    {
+        try
+        {
+            var files = Directory.GetFiles(directory, FileNamePattern).OrderBy(f => f).ToArray();
+            for (int i = 0; i < files.Length - (MaxLogFileCount - 1); i++)
+            {
+                try { File.Delete(files[i]); } catch { }
+            }
+        }
+        catch { }
+    }
     private static void AppendToFatalFile(string line)
     {
         // 二重起動していると両プロセスから同時に追記されて片方が失われる。

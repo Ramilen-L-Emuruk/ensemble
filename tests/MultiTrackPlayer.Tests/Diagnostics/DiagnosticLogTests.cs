@@ -21,8 +21,64 @@ public sealed class DiagnosticLogTests : IDisposable
     public void Dispose()
     {
         DiagnosticLog.Disable();
+        DiagnosticLog.Flush(TimeSpan.FromSeconds(5));
         if (Directory.Exists(_directory))
             Directory.Delete(_directory, recursive: true);
+    }
+
+    [Fact]
+    public void OverflowNotice_KeepsTimestampOrderIncludingInternalMessages()
+    {
+        DiagnosticLog.Enable(_directory);
+        string payload = new('x', 2048);
+        Parallel.For(0, 20_000, _ => DiagnosticLog.Write("burst", payload));
+        DiagnosticLog.Disable();
+        Assert.True(DiagnosticLog.Flush(TimeSpan.FromSeconds(10)));
+        var lines = File.ReadAllLines(Assert.Single(Directory.GetFiles(_directory, "session-*.log")));
+        Assert.Contains(lines, line => line.Contains("[log-queue]"));
+        var previous = TimeSpan.MinValue;
+        foreach (string line in lines)
+        {
+            Assert.True(TimeSpan.TryParse(line[..12], out var stamp));
+            Assert.True(stamp >= previous, $"timestamp reversed: {line[..Math.Min(line.Length, 100)]}");
+            previous = stamp;
+        }
+    }
+
+    [Fact]
+    public void UnwritableSession_DoesNotPreventEnablingAnotherSession()
+    {
+        Directory.CreateDirectory(_directory);
+        string invalid = Path.Combine(_directory, "file-not-folder");
+        File.WriteAllText(invalid, "not a directory");
+        DiagnosticLog.Enable(invalid);
+        Assert.True(DiagnosticLog.Flush(TimeSpan.FromSeconds(5)));
+        Assert.False(DiagnosticLog.Enabled);
+        string valid = Path.Combine(_directory, "valid");
+        DiagnosticLog.Enable(valid);
+        DiagnosticLog.Write("recovered", "available");
+        DiagnosticLog.Disable();
+        Assert.True(DiagnosticLog.Flush(TimeSpan.FromSeconds(5)));
+        Assert.Contains("[recovered] available", File.ReadAllText(Assert.Single(Directory.GetFiles(valid, "session-*.log"))));
+    }
+
+    [Fact]
+    public void RapidSessionSwitch_DoesNotSendOldRecordsToNewFile()
+    {
+        string second = Path.Combine(_directory, "second");
+        DiagnosticLog.Enable(_directory);
+        DiagnosticLog.Write("switch", "first-session-only");
+        DiagnosticLog.Disable();
+        DiagnosticLog.Enable(second);
+        DiagnosticLog.Write("switch", "second-session-only");
+        DiagnosticLog.Disable();
+        Assert.True(DiagnosticLog.Flush(TimeSpan.FromSeconds(5)));
+        string firstLog = File.ReadAllText(Assert.Single(Directory.GetFiles(_directory, "session-*.log")));
+        string secondLog = File.ReadAllText(Assert.Single(Directory.GetFiles(second, "session-*.log")));
+        Assert.Contains("first-session-only", firstLog);
+        Assert.DoesNotContain("second-session-only", firstLog);
+        Assert.Contains("second-session-only", secondLog);
+        Assert.DoesNotContain("first-session-only", secondLog);
     }
 
     [Fact]
@@ -37,6 +93,7 @@ public sealed class DiagnosticLogTests : IDisposable
         }
 
         DiagnosticLog.Enable(_directory);
+        Assert.True(DiagnosticLog.Flush(TimeSpan.FromSeconds(5)));
 
         string[] files = Directory.GetFiles(_directory, "session-*.log");
         Assert.True(files.Length <= 10, $"expected at most 10 files, but found {files.Length}");
@@ -49,22 +106,20 @@ public sealed class DiagnosticLogTests : IDisposable
 
     /// <summary>
     /// <b>打刻の順序とファイル上の行順が食い違わないことの回帰テスト。</b>
-    /// 同期経路（<c>Write</c>）は <c>FormatLine</c> をロック内で呼ぶ必要がある。外へ出すと
+    /// キューへの投入と<c>FormatLine</c>を同じ短いロック内で行う。外へ出すと
     /// 「打刻した順」と「書いた順」が入れ替わり、事象の順序を突き合わせる用途で
-    /// <b>タイムスタンプが信用できなくなる</b>（委譲経路とは要求が逆で、あちらは書き込みが
-    /// ずっと後になるので積む時点で打刻する）。
+    /// <b>タイムスタンプが信用できなくなる</b>。通常・委譲経路とも同じFIFOへ投入する。
     /// </summary>
     /// <remarks>
     /// <b>偽陽性は出ない。</b> ロック内で打刻していれば逆転は原理的に起きない。
     /// 逆に窓を踏み外せば見逃す（打刻はミリ秒精度なので、境界を跨いだ瞬間だけが検出の機会）。
     /// <b>通ったことは保証ではなく反証の不在。</b>
-    /// 反復回数は実測で決めた——<c>FormatLine</c> をロック外へ出すと 2 万行 × 2 スレッドで
-    /// 3 回連続して検出できた（所要 500ms 程度）。
+    /// キュー容量内で同時投入し、欠落なしで書き出された行を照合する。
     /// </remarks>
     [Fact(DisplayName = "同時に書いても、行のタイムスタンプはファイル上で逆転しない")]
     public async Task Write_ConcurrentCallers_KeepsTimestampsInFileOrder()
     {
-        const int linesPerThread = 20_000;
+        const int linesPerThread = 512;
 
         Directory.CreateDirectory(_directory);
         DiagnosticLog.Enable(_directory);
@@ -80,16 +135,15 @@ public sealed class DiagnosticLogTests : IDisposable
 
         // 閉じてから読む（書き込みが確定する）
         DiagnosticLog.Disable();
+        Assert.True(DiagnosticLog.Flush(TimeSpan.FromSeconds(5)));
 
         string logPath = Assert.Single(Directory.GetFiles(_directory, "session-*.log"));
         string[] lines = File.ReadAllLines(logPath);
 
-        // **このテストが同期経路で書いた行だけを見る。** 除外するものが 2 種類ある。
+        // このテストが書いた行だけを見る。除外するものが2種類ある。
         // ①Enable / Disable が自分で書く「診断ログ開始」「診断ログ終了」
         // ②**他のテストクラスが書いた行。** DiagnosticLog は静的なグローバル状態で、
-        //   xUnit はテストクラスを並列に走らせる。とくに委譲経路（WriteFatalDeferred）の行は
-        //   **打刻より後に書かれるのが設計どおり**なので、混ざると必ず逆転として現れる
-        //   （実際にこれで一度落ちた）。順序を保証するのは同期経路だけ
+        //   実行中に別の検出器からログが届くことがあるため、件数の検証から除く。
         var previous = TimeSpan.MinValue;
         int checkedLines = 0;
         for (int i = 0; i < lines.Length; i++)
