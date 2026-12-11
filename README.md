@@ -65,7 +65,7 @@ src/
 │   │                         VideoAudioSettingsPersistence.cs（動画別音声設定の識別と保存・復元）
 │   ├── Thumbnails/           シークバー用サムネイル生成・キャッシュ
 │   ├── Utilities/            ハードウェアデバイス生成等のユーティリティ
-│   │                         ChapterFileIdentity.cs（SHA-256とファイルIDキャッシュ）、ChapterIdentityJob.cs（非同期識別）
+│   │                         ChapterFileIdentity.cs（SHA-256とファイルIDキャッシュ）、ChapterIdentityJob.cs（非同期識別）、FileChangeJournal.cs（改名時のUSN履歴照合）
 │   └── Diagnostics/          診断ログ・滞留検出（音声・映像の停止を経過時間で検出）・映像のずれの検出（再生クロックとのずれが続くと記録）
 └── MultiTrackPlayer.UI/       WPF アプリ・MVVM ViewModel・XAML ビュー
     ├── Controls/              シークバー等のカスタムコントロール
