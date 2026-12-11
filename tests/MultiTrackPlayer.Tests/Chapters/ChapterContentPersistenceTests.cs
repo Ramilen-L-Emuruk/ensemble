@@ -135,6 +135,73 @@ public sealed class ChapterContentPersistenceTests : IDisposable
     }
 
     [Fact]
+    public async Task Identity_Rename_ReusesCachedHash_AndContentEditInvalidatesIt()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        Directory.CreateDirectory(_directory);
+        string path = Path.Combine(_directory, "before.bin");
+        string renamed = Path.Combine(_directory, "after.bin");
+        string cache = Path.Combine(_directory, "identity");
+        await File.WriteAllBytesAsync(path, new byte[] { 1, 2, 3, 4 });
+        // USNのない環境では高速経路を使わず、既存の全体ハッシュへ戻る。
+        if (FileChangeJournal.Capture(path) == null) return;
+        string hash = await ChapterFileIdentity.ResolveAsync(path, cache);
+        File.Move(path, renamed);
+        Assert.Equal(hash, ChapterFileIdentity.TryGetCachedHash(renamed, cache));
+        Assert.Equal(hash, await ChapterFileIdentity.ResolveAsync(renamed, cache));
+        DateTime write = File.GetLastWriteTimeUtc(renamed);
+        await File.WriteAllBytesAsync(renamed, new byte[] { 4, 3, 2, 1 });
+        File.SetLastWriteTimeUtc(renamed, write);
+        File.Move(renamed, path);
+        Assert.Null(ChapterFileIdentity.TryGetCachedHash(path, cache));
+        Assert.NotEqual(hash, await ChapterFileIdentity.ResolveAsync(path, cache));
+    }
+
+    [Fact]
+    public async Task Identity_MissingJournalCheckpoint_DoesNotTrustRename()
+    {
+        Directory.CreateDirectory(_directory);
+        string path = Path.Combine(_directory, "before.bin");
+        string renamed = Path.Combine(_directory, "after.bin");
+        string cache = Path.Combine(_directory, "identity");
+        await File.WriteAllBytesAsync(path, new byte[] { 1, 2, 3 });
+        await ChapterFileIdentity.ResolveAsync(path, cache);
+        foreach (string file in Directory.GetFiles(cache, "*.json"))
+        {
+            var entry = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(file))!;
+            entry["Checkpoint"] = null;
+            File.WriteAllText(file, entry.ToJsonString());
+        }
+        File.Move(path, renamed);
+        Assert.Null(ChapterFileIdentity.TryGetCachedHash(renamed, cache));
+    }
+
+    [Fact]
+    public async Task Identity_SameVolumeMove_ReusesCache_ButUnknownJournalDoesNot()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        Directory.CreateDirectory(_directory);
+        string path = Path.Combine(_directory, "before.bin");
+        string folder = Path.Combine(_directory, "moved");
+        Directory.CreateDirectory(folder);
+        string moved = Path.Combine(folder, "after.bin");
+        string cache = Path.Combine(_directory, "identity");
+        await File.WriteAllBytesAsync(path, new byte[] { 1, 2, 3 });
+        if (FileChangeJournal.Capture(path) == null) return;
+        string hash = await ChapterFileIdentity.ResolveAsync(path, cache);
+        File.Move(path, moved);
+        Assert.Equal(hash, ChapterFileIdentity.TryGetCachedHash(moved, cache));
+        foreach (string file in Directory.GetFiles(cache, "*.json"))
+        {
+            var entry = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(file))!;
+            entry["Checkpoint"]!["JournalId"] = 0;
+            File.WriteAllText(file, entry.ToJsonString());
+        }
+        File.Move(moved, path);
+        Assert.Null(ChapterFileIdentity.TryGetCachedHash(path, cache));
+    }
+
+    [Fact]
     public async Task Identity_Cancellation_DoesNotBlockNextJob()
     {
         Directory.CreateDirectory(_directory);
