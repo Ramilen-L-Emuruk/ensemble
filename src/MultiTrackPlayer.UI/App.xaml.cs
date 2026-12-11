@@ -103,6 +103,8 @@ namespace MultiTrackPlayer.UI
             WaitForIpcShutdown();
             _ipcListenCts.Dispose();
             SingleInstanceService.Release();
+            DiagnosticLog.Disable();
+            DiagnosticLog.Flush(TimeSpan.FromMilliseconds(500));
             base.OnExit(e);
         }
 
@@ -124,12 +126,18 @@ namespace MultiTrackPlayer.UI
 
         // 例外を握りつぶさず、診断ログに残してから既定の異常終了動作に委ねる。
         // e.Handled は意図的に設定しない（原因不明の状態で動作を続けるより、異常終了させて記録を残す）。
-        // WriteFatal はデバッグモードが無効でも記録するため、初回のクラッシュでも手がかりが残る。
+        // 無効時も異常ログを投入し、未処理例外の終了前には期限付きで書き出しを待つ。
         private static void OnUnhandledException(object sender, UnhandledExceptionEventArgs e)
-            => DiagnosticLog.WriteFatal("fatal", $"AppDomain.UnhandledException isTerminating={e.IsTerminating}: {e.ExceptionObject}");
+        {
+            DiagnosticLog.WriteFatal("fatal", $"AppDomain.UnhandledException isTerminating={e.IsTerminating}: {e.ExceptionObject}");
+            DiagnosticLog.Flush(TimeSpan.FromMilliseconds(500));
+        }
 
         private static void OnDispatcherUnhandledException(object sender, DispatcherUnhandledExceptionEventArgs e)
-            => DiagnosticLog.WriteFatal("fatal", $"Dispatcher.UnhandledException: {e.Exception}");
+        {
+            DiagnosticLog.WriteFatal("fatal", $"Dispatcher.UnhandledException: {e.Exception}");
+            DiagnosticLog.Flush(TimeSpan.FromMilliseconds(500));
+        }
 
         private static void OnUnobservedTaskException(object? sender, UnobservedTaskExceptionEventArgs e)
             => DiagnosticLog.WriteFatal("fatal", $"TaskScheduler.UnobservedTaskException: {e.Exception}");
