@@ -43,6 +43,7 @@
 src/
 ├── MultiTrackPlayer.Core/    モデル・インターフェース（依存なし。ViewModel・エンジンから切り出した純ロジックを含む）
 │   ├── Models/AudioVolume.cs マスター・トラック音量の上限・既定値・増幅率の検証
+│   ├── Models/AudioBalance.cs 区間抽出計画・無音ゲート付き音量計測・一回限りの音量配分
 │   ├── Models/VideoViewport.cs カーソル基準ズームとドラッグの共通表示範囲
 │   ├── Models/VideoAudioSettingsStore.cs 内容キーのトラック音量・ミュート保存と識別中の編集保護
 │   ├── Models/VideoAudioSettingsSession.cs フォルダ既定・保存値・識別中の操作の合成
@@ -62,6 +63,7 @@ src/
 │   ├── Video/                映像フレームリング（GPU/CPU）・SlotSequencer・due選択・VideoCatchUpPolicyの遅延回復判定
 │   ├── Sync/                 audio-master 再生クロック・シーク後のプリロール待ち合わせ
 │   ├── Audio/                マルチトラックミキサー・トラック状態
+│   │                         AudioBalanceAnalyzer.cs（再生と独立した音量解析）
 │   │                         VideoAudioSettingsPersistence.cs（動画別音声設定の識別と保存・復元）
 │   ├── Thumbnails/           シークバー用サムネイル生成・キャッシュ
 │   ├── Utilities/            ハードウェアデバイス生成等のユーティリティ
@@ -71,6 +73,7 @@ src/
     ├── Controls/              シークバー等のカスタムコントロール
     ├── Rendering/             D3DImage ブリッジ・映像子ウィンドウ（HwndHost）
     ├── ViewModels/            MVVM ViewModel
+    │                         MainViewModel.AudioBalance.cs（一回限りの自動音量調整と競合防止）
     ├── Converters/VolumeSliderConverter.cs 音量とスライダー位置の相互変換
     ├── Interop/FileOpenActivation.cs 外部ファイル起動時の復元・前面化・入力フォーカス
     ├── Windows/               ミキサー・プレイリスト・チャプター・ショートカット・デバッグ・透過オーバーレイ各ウィンドウ
@@ -82,6 +85,8 @@ tests/
 └── MultiTrackPlayer.Tests/    xUnit（純ロジックとFFmpeg統合テスト。Integrationには別D3D11デバイス間の共有映像同期・読み戻し検証を含む）
     ├── Audio/MultiTrackMixerVolumeTests.cs 増幅・上限・PCM範囲・音量復帰の検証
     ├── Audio/VolumeSliderScaleTests.cs 音量スライダーの尺度・相互変換の検証
+    ├── Audio/AudioBalanceTests.cs 音量推定・ゲイン制限・混合ヘッドルーム・抽出範囲の検証
+    ├── Integration/AudioBalanceAnalyzerTests.cs 複数音声・区間シーク・キャンセル・再解析の検証
     ├── Chapters/ChapterContentPersistenceTests.cs 内容識別・移行・編集競合・旧データ保全の検証
     ├── Thumbnails/ThumbnailContentCacheTests.cs サムネイル内容キー・旧キャッシュ移行・破損検出
     └── Integration/ThumbnailIdentityTests.cs 旧画像を別動画へ内容登録しないことの検証

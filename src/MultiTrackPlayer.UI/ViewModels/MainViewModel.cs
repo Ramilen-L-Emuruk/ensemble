@@ -314,6 +314,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     private void OnAudioTrackSettingsChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
+        NoteAudioBalanceSettingChange(e.PropertyName);
         if (_applyingTrackAudioSettings) return;
         if(sender is AudioTrackViewModel track && _videoAudioSettings != null)
         {
@@ -441,6 +442,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     public bool OpenFile(string path)
     {
         if (_isDisposed) return false;
+        AutoBalanceCommand.Cancel();
         DiagnosticLog.Write("open", $"OpenFile path={System.IO.Path.GetFileName(path)}");
         // 現在地は開く前に移す。開けなかった場合もここに残ることで、「次へ」を押し直したときに
         // 同じファイルを再試行し続けない。ファイルを開く経路はすべてここを通るため、
@@ -475,6 +477,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     /// </summary>
     private void ResetMediaState()
     {
+        AutoBalanceCommand.Cancel();
         EndVideoAudioSettings();
         Thumbnails.Cancel();
         _titleNoticeTimer.Stop();
@@ -876,6 +879,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
     public void Dispose()
     {
         if (_isDisposed) return;
+        AutoBalanceCommand.Cancel();
         EndVideoAudioSettings();
         _isDisposed = true;
         // 破棄後にティックが後追いで発生し、閉じたウィンドウのバインド先を触るのを防ぐ

@@ -25,6 +25,9 @@ public partial class AudioTrackViewModel : ObservableObject
     partial void OnVolumeChanged(double value) => _setVolume(TrackNumber, (float)(value / 100.0));
 
     [RelayCommand]
+    private void ResetVolume() => Volume = AudioVolume.UnityPercent;
+
+    [RelayCommand]
     private void ToggleMute() => IsMuted = !IsMuted;
 
     [RelayCommand]
